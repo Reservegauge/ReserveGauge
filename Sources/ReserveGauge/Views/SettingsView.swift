@@ -1,0 +1,476 @@
+import SwiftUI
+import AppKit
+import UserNotifications
+
+struct SettingsView: View {
+    @EnvironmentObject var state: AppState
+    var onBack: () -> Void
+
+    @State private var historyResetFailed = false
+    @State private var bridgeMessage: String?
+    @State private var notificationPermission: UNAuthorizationStatus?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            Divider().overlay(Theme.divider)
+            GlassScroll {
+                VStack(alignment: .leading, spacing: 14) {
+                    providersSection
+                    forecastSection
+                    menuBarSection
+                    notificationsSection
+                    if SourceDistribution.allowsBundledIntegrations {
+                        activitySection
+                        claudeSection
+                    }
+                    codexSection
+                    comingSoonSection
+                    dataSection
+                    feedbackSection
+                    diagnosticsSection
+                }
+                .padding(14)
+            }
+        }
+        .frame(width: Theme.popoverWidth, height: Theme.popoverHeight)
+        .onAppear {
+            state.refreshConnections()
+            UNUserNotificationCenter.current().getNotificationSettings { settings in
+                DispatchQueue.main.async { notificationPermission = settings.authorizationStatus }
+            }
+        }
+    }
+
+    private var header: some View {
+        HStack {
+            Button(action: onBack) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .buttonStyle(IconButtonStyle())
+            Text("Settings")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Theme.textPrimary)
+            Spacer()
+        }
+        .padding(12)
+    }
+
+    // MARK: - Sections
+
+    private var providersSection: some View {
+        section("Providers") {
+            Toggle("Codex", isOn: binding(for: .codex))
+            Toggle("Claude Code", isOn: binding(for: .claude))
+            Toggle("Grok", isOn: binding(for: .grok))
+            Toggle("GitHub Copilot", isOn: binding(for: .copilot))
+            Toggle("Google Antigravity", isOn: $state.settings.showAntigravityUsage)
+
+            Divider().overlay(Theme.divider).padding(.vertical, 2)
+            Text("How to connect")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Theme.textTertiary)
+            ProviderConnectList()
+            Text("Credentials go only to their provider. Usage history stays on your Mac.")
+                .font(.system(size: 10))
+                .foregroundStyle(Theme.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var forecastSection: some View {
+        section("Forecast") {
+            Picker("Default basis", selection: Binding(
+                get: { state.settings.forecastBasis },
+                set: { state.setBasis($0) }
+            )) {
+                ForEach(ForecastBasis.allCases) { Text($0.shortLabel).tag($0) }
+            }
+            .pickerStyle(.menu)
+        }
+    }
+
+    private var menuBarSection: some View {
+        section("Menu bar") {
+            Picker("Display mode", selection: $state.settings.menuBarDisplayMode) {
+                ForEach(MenuBarDisplayMode.allCases) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.menu)
+
+            Text(state.settings.menuBarDisplayMode.detail)
+                .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            // Live preview of exactly what the menu bar will show.
+            HStack(spacing: 6) {
+                Text("Preview")
+                    .font(.system(size: 11)).foregroundStyle(Theme.textTertiary)
+                Spacer()
+                HStack(spacing: 4) {
+                    Image(systemName: MenuBarTitleBuilder.symbol(for: state.globalStatus))
+                        .foregroundStyle(Theme.color(for: state.globalStatus))
+                    let title = MenuBarTitleBuilder.title(state: state)
+                    if !title.isEmpty {
+                        Text(title).font(.system(size: 12, weight: .medium).monospacedDigit())
+                    }
+                }
+                .foregroundStyle(Theme.textPrimary)
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
+            }
+
+            // Which window the numeric modes report (5-hour vs weekly).
+            if [.minimal, .compact, .auto].contains(state.settings.menuBarDisplayMode) {
+                Picker("Window", selection: $state.settings.menuBarWindow) {
+                    Text("5-hour").tag(WindowKind.fiveHour)
+                    Text("Weekly").tag(WindowKind.sevenDay)
+                }
+                .pickerStyle(.menu)
+            }
+
+            // Which provider the focused modes use.
+            if state.settings.menuBarDisplayMode == .providerFocus {
+                Picker("Show provider", selection: $state.settings.focusedProvider) {
+                    ForEach(state.sortedEnabledProviders, id: \.self) { Text($0.displayName).tag($0) }
+                }
+                .pickerStyle(.menu)
+            }
+
+            Text("Icon only stays visible on a crowded or notched menu bar.")
+                .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
+            Toggle("Show remaining (reserve)", isOn: $state.settings.showRemaining)
+            Text("On: shows what's left (e.g. 98%), like Codex. Off: shows used.")
+                .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
+            Toggle("Show spend in £ (GBP)", isOn: $state.settings.currencyGBP)
+            Text("Estimated spend uses approximate token prices; off shows $ (USD).")
+                .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
+            Toggle("Show spend tracking", isOn: $state.settings.showSpendTracking)
+            Text("Today, 30-day and weekly spend estimates in Daily usage. Off hides all of them.")
+                .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
+            Stepper(value: $state.settings.extraUsageBudgetGBP, in: 0...1000, step: 5) {
+                Text(state.settings.extraUsageBudgetGBP > 0
+                     ? "Overage budget: £\(Int(state.settings.extraUsageBudgetGBP))"
+                     : "Overage budget: off")
+                    .font(.system(size: 12))
+            }
+            Text("Warns when Claude pre-paid overage (real money beyond your plan) crosses this.")
+                .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
+            Toggle("Start at login", isOn: Binding(
+                get: { state.startAtLoginEffective },
+                set: { state.setStartAtLogin($0) }
+            ))
+        }
+    }
+
+
+    private var notificationsSection: some View {
+        section("Notifications") {
+            Toggle("Enable alerts", isOn: Binding(
+                get: { state.settings.notificationsEnabled },
+                set: { state.setNotifications($0) }
+            ))
+            if state.settings.notificationsEnabled {
+                Toggle("Notify when a limit resets", isOn: Binding(
+                    get: { state.settings.notifyOnReset },
+                    set: { state.setNotifyOnReset($0) }
+                ))
+                Text("Reset alerts include expected reminders for remembered signed-out accounts. Sign in to confirm current availability.")
+                    .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if notificationPermission == .denied {
+                    Text("macOS has blocked ReserveGauge alerts. Allow notifications in System Settings, then return here.")
+                        .font(.system(size: 9.5)).foregroundStyle(Theme.watch)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Toggle("Usage & pace warnings", isOn: $state.settings.notifyUsageWarnings)
+                if state.settings.notifyUsageWarnings {
+                    thresholdRow("5h usage above", value: $state.settings.notificationThresholds.fiveHourUsageAbove, range: 50...100)
+                    thresholdRow("5h forecast above", value: $state.settings.notificationThresholds.fiveHourForecastAbove, range: 50...140)
+                    thresholdRow("Time to limit under (min)", value: $state.settings.notificationThresholds.timeToLimitUnderMinutes, range: 10...120)
+                }
+                snoozeRow
+                Text("Alerts are silenced in demo mode.")
+                    .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
+            }
+        }
+    }
+
+    /// "Done for the day" snooze: mute alerts for a while without disabling them.
+    @ViewBuilder
+    private var snoozeRow: some View {
+        HStack {
+            if let until = state.settings.notificationsSnoozedUntil, until > Date() {
+                Text("Snoozed until \(TimeFormatting.clock(until))")
+                    .font(.system(size: 11)).foregroundStyle(Theme.watch)
+                Spacer()
+                smallButton("Resume") { state.settings.notificationsSnoozedUntil = nil }
+            } else {
+                Text("Snooze alerts").font(.system(size: 11)).foregroundStyle(Theme.textSecondary)
+                Spacer()
+                Menu("Snooze") {
+                    Button("For 1 hour") { snooze(3600) }
+                    Button("For 3 hours") { snooze(3 * 3600) }
+                    Button("Until tomorrow") { snoozeUntilTomorrow() }
+                }
+                .menuStyle(.borderlessButton).fixedSize()
+            }
+        }
+    }
+
+    private func snooze(_ seconds: TimeInterval) {
+        state.settings.notificationsSnoozedUntil = Date().addingTimeInterval(seconds)
+    }
+    private func snoozeUntilTomorrow() {
+        let cal = Calendar.current
+        let tomorrow = cal.date(byAdding: .day, value: 1, to: Date()) ?? Date()
+        state.settings.notificationsSnoozedUntil =
+            cal.date(bySettingHour: 9, minute: 0, second: 0, of: tomorrow)
+    }
+
+    private var activitySection: some View {
+        section("Activity") {
+            Toggle("Show activity in the menu bar", isOn: Binding(
+                get: { state.settings.activityOrbEnabled },
+                set: { state.setActivityOrbEnabled($0) }
+            ))
+            if let error = state.activityHookError {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
+            Text("The indicator spins while Claude or Codex is working. Turn on alerts to get a notification when a task finishes.")
+                .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if state.settings.activityOrbEnabled {
+                VStack(alignment: .leading, spacing: 4) {
+                    orbLegendRow(Color(red: 0x0a/255, green: 0x84/255, blue: 0xff/255),
+                                 "Left dot, blue — Claude Code is working")
+                    orbLegendRow(Color(red: 0xff/255, green: 0x9f/255, blue: 0x0a/255),
+                                 "Right dot, amber — Codex is working")
+                    orbLegendRow(Color(red: 0x34/255, green: 0xc7/255, blue: 0x59/255),
+                                 "Green: finished. Stays green until the next task.")
+                }
+                .padding(.top, 2)
+                Text("Turning this on adds lightweight hooks to Claude Code and Codex so the app can tell when they start and finish. Turning it off removes them again.")
+                    .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("Uses a little more battery while agents are running, since it checks for activity more often. Smart polling eases off automatically on battery and speeds up when you're plugged in.")
+                    .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Toggle("Show running agents in the app", isOn: Binding(
+                    get: { state.settings.showAgentsInApp },
+                    set: { state.settings.showAgentsInApp = $0 }
+                ))
+            }
+        }
+    }
+
+    private func orbLegendRow(_ color: Color, _ text: String) -> some View {
+        HStack(spacing: 6) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(text).font(.system(size: 9.5)).foregroundStyle(Theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var claudeSection: some View {
+        section("Claude bridge") {
+            HStack(spacing: 6) {
+                StatusPill(text: bridgeStateLabel, color: bridgeStateColor, filled: true)
+                Spacer()
+            }
+            HStack(spacing: 8) {
+                smallButton("Install") { bridgeMessage = state.installClaudeBridge() }
+                smallButton("Repair") { bridgeMessage = state.repairClaudeBridge() }
+                smallButton("Uninstall") { bridgeMessage = state.uninstallClaudeBridge() }
+            }
+            if let bridgeMessage {
+                Text(bridgeMessage).font(.system(size: 10)).foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var codexSection: some View {
+        section("Codex") {
+            HStack {
+                StatusPill(text: state.codexAvailable ? "Found in PATH" : "Not found",
+                           color: state.codexAvailable ? Theme.safe : Theme.neutral, filled: true)
+                Spacer()
+            }
+            Text(state.codexAvailable
+                 ? "Codex usage appears live when demo mode is off."
+                 : "Install the Codex CLI to enable live usage.")
+                .font(.system(size: 10)).foregroundStyle(Theme.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var comingSoonSection: some View {
+        section("More providers") {
+            ForEach(["Cursor"], id: \.self) { name in
+                HStack {
+                    Image(systemName: "plus.circle")
+                        .font(.system(size: 11)).foregroundStyle(Theme.textTertiary)
+                    Text(name).foregroundStyle(Theme.textSecondary)
+                    Spacer()
+                    Text("coming soon").font(.system(size: 10)).foregroundStyle(Theme.textTertiary)
+                }
+            }
+        }
+    }
+
+    private var dataSection: some View {
+        section("Data") {
+            Toggle("Demo mode", isOn: Binding(
+                get: { state.settings.demoMode },
+                set: { state.setDemoMode($0) }
+            ))
+            Text("Shows sample data so you can explore the app without your own usage.")
+                .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
+            if !state.settings.demoMode {
+                HStack {
+                    smallButton("Export CSV") { state.exportCSV() }
+                    Spacer()
+                }
+                DisclosureGroup {
+                    HStack {
+                        smallButton("Reset history") { historyResetFailed = !state.resetLocalHistory() }
+                        Spacer()
+                    }
+                    if historyResetFailed {
+                        Text("Couldn’t clear history. Check that the local data folder is writable and try again.")
+                            .font(.caption).foregroundStyle(.red)
+                    }
+                    Text("Clears saved quota readings. Your provider session history is unchanged. Readings older than \(state.settings.retentionDays) days are automatically removed.")
+                        .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } label: {
+                    Text("Advanced").font(.system(size: 12))
+                }
+            }
+        }
+    }
+
+    private var feedbackSection: some View {
+        section("Feedback") {
+            HStack {
+                smallButton("Report a bug or suggestion") { sendFeedback() }
+                Spacer()
+            }
+            Text("Opens your email app.")
+                .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
+        }
+    }
+
+    /// Open the mail client with version + OS prefilled so reports have context.
+    private func sendFeedback() {
+        let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let os = ProcessInfo.processInfo.operatingSystemVersionString
+        let subject = "ReserveGauge feedback (v\(v))"
+        let body = "What happened, or what you'd like next:\n\n\n---\nApp v\(v) · \(os)"
+        func enc(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? s }
+        if let url = URL(string: "mailto:hello@reservegauge.com?subject=\(enc(subject))&body=\(enc(body))") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private var diagnosticsSection: some View {
+        section("Diagnostics") {
+            ForEach(state.sortedEnabledProviders, id: \.self) { p in
+                if let h = state.providerHealth[p] {
+                    HStack {
+                        Text(p.displayName).foregroundStyle(Theme.textSecondary)
+                        Spacer()
+                        Text("\(h.state.rawValue) · \(h.detail)")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Theme.textTertiary)
+                    }
+                }
+            }
+            if let last = state.lastRefresh {
+                Text("Last update: \(TimeFormatting.clock(last))")
+                    .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
+            }
+            HStack {
+                smallButton("Copy redacted diagnostics") { state.copyDiagnostics() }
+                Spacer()
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func binding(for provider: Provider) -> Binding<Bool> {
+        Binding(
+            get: { state.settings.enabledProviders.contains(provider) },
+            set: { state.toggleProvider(provider, enabled: $0) }
+        )
+    }
+
+    private func thresholdRow(_ label: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
+        HStack {
+            Text(label).font(.system(size: 11)).foregroundStyle(Theme.textSecondary)
+            Spacer()
+            Text("\(Int(value.wrappedValue))").font(.monoNumber(11)).foregroundStyle(Theme.textPrimary)
+            Stepper("", value: value, in: range, step: 5).labelsHidden()
+        }
+    }
+
+    private var bridgeStateLabel: String {
+        switch state.claudeBridgeState.state {
+        case .installed: return "Installed"
+        case .wrapping: return "Wrapping existing"
+        case .foreign: return "Other status line"
+        case .notInstalled: return "Not installed"
+        case .error: return "Error"
+        }
+    }
+
+    private var bridgeStateColor: Color {
+        switch state.claudeBridgeState.state {
+        case .installed, .wrapping: return Theme.safe
+        case .foreign: return Theme.watch
+        case .notInstalled: return Theme.neutral
+        case .error: return Theme.limited
+        }
+    }
+
+    private func smallButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .padding(.horizontal, 10).padding(.vertical, 5)
+        }
+        .buttonStyle(.plain)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(Theme.stroke, lineWidth: 1))
+        .foregroundStyle(Theme.textPrimary)
+    }
+
+    @ViewBuilder
+    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title.uppercased())
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Theme.textTertiary)
+                .tracking(0.5)
+            content()
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.textPrimary)
+                .tint(Theme.accent)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background {
+            // Settings is dense — use a properly frosted, slightly tinted backing
+            // (not near-clear glass) so every label reads over any backdrop.
+            let s = RoundedRectangle(cornerRadius: Theme.cardCorner, style: .continuous)
+            s.fill(.regularMaterial)
+                .overlay(s.fill(Color.black.opacity(0.18)))
+        }
+        .overlay(RoundedRectangle(cornerRadius: Theme.cardCorner, style: .continuous)
+            .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75))
+    }
+}

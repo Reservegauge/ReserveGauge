@@ -1,37 +1,57 @@
 # ReserveGauge
 
-ReserveGauge is a free native macOS menu-bar app for tracking AI-coding usage.
-It shows live Claude Code and Codex limits, reset times, recent history and a
-forecast of whether your current pace will last until reset. Grok and GitHub
-Copilot are included too.
+ReserveGauge is a free macOS menu-bar app for tracking AI coding quotas. It shows usage, reset times and forecasts for supported accounts. It reads Codex, Claude Code, Grok, GitHub Copilot and Google Antigravity. Antigravity shows quota by model group.
 
 ![ReserveGauge menu-bar forecast](https://reservegauge.com/assets/shots/popover-demo.webp)
 
-## Download
+## Install
 
-- [Download the latest notarised DMG](https://github.com/Reservegauge/ReserveGauge/releases/latest)
-- [Download from reservegauge.com](https://reservegauge.com/#get)
-- Install with Homebrew:
+[Download the notarised DMG](https://github.com/Reservegauge/ReserveGauge/releases/latest) or install with Homebrew.
 
-  ```sh
-  brew install --cask Reservegauge/tap/reservegauge
-  ```
+```sh
+brew install --cask Reservegauge/tap/reservegauge
+```
 
-ReserveGauge requires macOS 13 Ventura or later and supports Apple Silicon and
-Intel Macs. It is free, including forecasts. No account or card is required.
+The official app supports macOS 13 Ventura or later on Apple Silicon and Intel.
 
-## Privacy
+## Build from source
 
-Usage history is stored on your Mac. Provider credentials are sent only to the
-provider you selected, not to ReserveGauge. Read the full
-[privacy policy](https://reservegauge.com/privacy).
+The [v1.0.131 source snapshot](https://github.com/Reservegauge/ReserveGauge/tree/v1.0.131-source) is based on the current [signed release](https://github.com/Reservegauge/ReserveGauge/releases/tag/v1.0.131). The public build script makes a separate local app.
 
-## Support and feedback
+Use macOS with Xcode 26 or later selected in `xcode-select`. SwiftPM uses the Sparkle version pinned in `Package.resolved`.
 
-Use [GitHub Issues](https://github.com/Reservegauge/ReserveGauge/issues) for bug
-reports and feature requests, or email [hello@reservegauge.com](mailto:hello@reservegauge.com).
+```sh
+git clone https://github.com/Reservegauge/ReserveGauge.git
+cd ReserveGauge
+./build-app.sh
+open 'build/ReserveGauge Source.app'
+```
 
-## Source availability
+For a demo window with sample quota, run:
 
-ReserveGauge is freeware, not open source. This repository hosts downloads,
-release notes and public issue tracking. The source code is not published.
+```sh
+open -n 'build/ReserveGauge Source.app' --args --preview --demo
+```
+
+The local app uses ad-hoc signing and keeps its settings and history in `~/Library/Application Support/ReserveGauge Source`. It reads live quotas through your existing provider sign-ins. Local builds have no update feed or official first-use counters, and leave the provider hooks and global shortcut to the official app.
+
+## Tests
+
+The following checks use synthetic data. Install Python 3 for the transport and storage checks.
+
+```sh
+bash Tools/test-core.sh
+bash Tools/test-codex-transport.sh
+bash Tools/test-claude-readonly-auth.sh
+bash Tools/test-storage-locks.sh
+```
+
+## Privacy and contributions
+
+Usage history stays on your Mac. The collectors send provider credentials to the service they belong to. The [privacy policy](https://reservegauge.com/privacy) describes the official app and website.
+
+Report bugs and propose changes through [GitHub Issues](https://github.com/Reservegauge/ReserveGauge/issues). Include the app version, macOS version and provider, with account details and credentials removed. For security reports, see [SECURITY.md](SECURITY.md).
+
+## Licence
+
+The macOS source is available under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) and the [Sparkle licence and third-party notices](LICENSES/Sparkle.txt).
