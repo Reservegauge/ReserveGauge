@@ -1,0 +1,52 @@
+# ReserveGauge for Windows (preview)
+
+A taskbar strip and dashboard showing how much Codex, Claude Code, Grok and Google
+Antigravity quota is left, when each window resets, and whether your recent pace
+will reach it.
+
+This is an early preview for Windows 11 (x64). It has been used on one PC. The
+download is not code-signed, so Windows SmartScreen will warn before first run.
+
+## Run it
+
+Download `ReserveGauge-Windows-preview.zip`, unzip it and run `ReserveGauge.exe`.
+Nothing else needs installing. Click the strip in the taskbar for the dashboard;
+the sliders button opens settings, including Start with Windows.
+
+## Connect providers
+
+| Provider | What it needs |
+|---|---|
+| Codex | The Codex desktop app or CLI, signed in |
+| Claude Code | Claude Code, signed in. Expired tokens are renewed by using Claude Code |
+| Grok | `grok login --oauth` |
+| Google Antigravity | Antigravity CLI 1.5.22 or later, signed in with `agy` |
+
+## What it reads and sends
+
+Each provider is read with the sign-in already on your PC. The Claude and Grok
+tokens are sent only to that provider's own usage endpoint. Codex and Antigravity
+are read through their own CLIs. ReserveGauge does not store or log credentials,
+and has no analytics. Readings and settings stay in `%LOCALAPPDATA%\ReserveGauge`.
+
+## Limits of the preview
+
+- Forecasts are a straight line from recent use. The Mac app also learns your
+  usual pattern, so expect Windows to look harsher after a busy few hours.
+- The strip sits left of the tray on the primary, bottom taskbar. With a very full
+  taskbar it can overlap app buttons. It hides behind full-screen apps.
+- No charts, alerts, spend tracking or running-agent list yet.
+
+## Build
+
+Needs the .NET 10 SDK.
+
+```powershell
+dotnet run --project windows/ReserveGauge.Tests
+```
+
+```powershell
+.\windows\publish.ps1
+```
+
+The second command runs the checks and writes the download to `windows/dist/`.

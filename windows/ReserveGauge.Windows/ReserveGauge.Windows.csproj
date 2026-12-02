@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Version>0.1.0</Version>
+    <Product>ReserveGauge</Product>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\ReserveGauge.WindowsProbe\ReserveGauge.WindowsProbe.csproj" />
+    <EmbeddedResource Include="Assets\favicon-32.png" LogicalName="favicon-32.png" />
+    <InternalsVisibleTo Include="ReserveGauge.Tests" />
+  </ItemGroup>
+</Project>

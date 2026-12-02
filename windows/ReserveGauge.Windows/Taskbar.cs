@@ -1,0 +1,60 @@
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace ReserveGauge.Windows;
+
+/// <summary>Where the strip belongs: inside the primary taskbar, immediately left of the notification area.
+/// All rectangles are in device pixels.</summary>
+internal static class Taskbar
+{
+    private const int Gap = 8;
+
+    /// <summary>Top-left for a strip of this size, or null when it should not be on screen.</summary>
+    internal static Point? Place(Rectangle screen, Rectangle bar, Rectangle? tray, Size strip, bool fullScreenAppInFront)
+    {
+        if (fullScreenAppInFront || bar.Width < bar.Height) { return null; }
+        // An auto-hidden taskbar is parked almost entirely off screen.
+        if (Rectangle.Intersect(screen, bar).Height < bar.Height / 2) { return null; }
+        var right = tray is { Width: > 0 } t && t.Left > bar.Left && t.Left < bar.Right ? t.Left : bar.Right - 330;
+        var left = right - strip.Width - Gap;
+        return left < bar.Left ? null : new Point(left, bar.Top + (bar.Height - strip.Height) / 2);
+    }
+
+    /// <summary>The position right now, or null to hide. <paramref name="own"/> is the strip's own handle.</summary>
+    internal static Point? Locate(Size strip, nint own)
+    {
+        var screen = System.Windows.Forms.Screen.PrimaryScreen?.Bounds ?? Rectangle.Empty;
+        var bar = FindWindow("Shell_TrayWnd", null);
+        if (bar == 0 || !TryRect(bar, out var barRect)) { return null; }
+        var notify = FindWindowEx(bar, 0, "TrayNotifyWnd", null);
+        Rectangle? tray = notify != 0 && TryRect(notify, out var trayRect) ? trayRect : null;
+        return Place(screen, barRect, tray, strip, FullScreenAppInFront(screen, own));
+    }
+
+    private static bool FullScreenAppInFront(Rectangle screen, nint own)
+    {
+        var front = GetForegroundWindow();
+        if (front == 0 || front == own || !TryRect(front, out var rect) || !rect.Contains(screen)) { return false; }
+        var name = new StringBuilder(64);
+        _ = GetClassName(front, name, name.Capacity);
+        // The desktop itself covers the screen too.
+        return name.ToString() is not ("Progman" or "WorkerW" or "Shell_TrayWnd");
+    }
+
+    private static bool TryRect(nint window, out Rectangle rectangle)
+    {
+        var ok = GetWindowRect(window, out var r);
+        rectangle = ok ? Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom) : Rectangle.Empty;
+        return ok;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect { public int Left, Top, Right, Bottom; }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern nint FindWindow(string className, string? title);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern nint FindWindowEx(nint parent, nint after, string className, string? title);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(nint window, out Rect rect);
+    [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(nint window, StringBuilder name, int capacity);
+}

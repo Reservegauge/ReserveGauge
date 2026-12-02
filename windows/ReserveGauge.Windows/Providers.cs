@@ -1,0 +1,169 @@
+using System.Diagnostics;
+using System.IO;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+
+namespace ReserveGauge.Windows;
+
+/// <summary>Live Claude, Grok and Gemini quota readers. Tokens are read locally, sent only to the
+/// provider's own endpoint, and never logged or stored. Gemini goes through the Antigravity CLI.</summary>
+internal static class ProviderFetcher
+{
+    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
+    private static readonly string Home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+    internal static async Task<(List<Snapshot> Snapshots, string Status)> FetchClaudeAsync()
+    {
+        var path = Path.Combine(Home, ".claude", ".credentials.json");
+        if (!File.Exists(path)) { return ([], "Claude Code is not signed in."); }
+        string token; DateTimeOffset expires;
+        try
+        {
+            using var document = JsonDocument.Parse(File.ReadAllText(path));
+            var oauth = document.RootElement.GetProperty("claudeAiOauth");
+            token = oauth.GetProperty("accessToken").GetString() ?? "";
+            expires = DateTimeOffset.FromUnixTimeMilliseconds(oauth.GetProperty("expiresAt").GetInt64());
+        }
+        catch (Exception exception) when (exception is JsonException or KeyNotFoundException or InvalidOperationException or IOException) { return ([], "Claude credential was unreadable."); }
+        // Claude Code owns token rotation. Refreshing here could invalidate its refresh token, so wait for it.
+        if (token.Length == 0 || expires <= DateTimeOffset.UtcNow.AddSeconds(60)) { return ([], "Claude token expired. Use Claude Code once to refresh it."); }
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.anthropic.com/api/oauth/usage");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        request.Headers.Add("anthropic-beta", "oauth-2025-04-20");
+        try
+        {
+            using var response = await Http.SendAsync(request);
+            if (!response.IsSuccessStatusCode) { return ([], $"Claude usage returned HTTP {(int)response.StatusCode}."); }
+            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            var now = DateTimeOffset.UtcNow; var snapshots = new List<Snapshot>();
+            Add(document.RootElement, "five_hour", 300, now, snapshots);
+            Add(document.RootElement, "seven_day", 10_080, now, snapshots);
+            return snapshots.Count == 0 ? ([], "Claude usage had an unrecognised shape.") : (snapshots, "ok");
+        }
+        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or JsonException) { return ([], "Claude usage could not be reached."); }
+
+        static void Add(JsonElement root, string key, double minutes, DateTimeOffset now, List<Snapshot> into)
+        {
+            if (!root.TryGetProperty(key, out var window) || window.ValueKind != JsonValueKind.Object || !window.TryGetProperty("utilization", out var u) || !u.TryGetDouble(out var used)) { return; }
+            used = Math.Clamp(used, 0, 100);
+            var reset = window.TryGetProperty("resets_at", out var r) && r.ValueKind == JsonValueKind.String && DateTimeOffset.TryParse(r.GetString(), out var parsed) ? parsed : now.AddMinutes(minutes);
+            into.Add(new Snapshot("claude", now, reset, used, 100 - used, minutes));
+        }
+    }
+
+    internal static async Task<(List<Snapshot> Snapshots, string Status)> FetchGrokAsync()
+    {
+        var path = Path.Combine(Home, ".grok", "auth.json");
+        if (!File.Exists(path)) { return ([], "Grok is not signed in. Run: grok login --oauth"); }
+        string? token = null;
+        try
+        {
+            using var document = JsonDocument.Parse(File.ReadAllText(path));
+            foreach (var entry in document.RootElement.EnumerateObject())
+            {
+                if (entry.Value.ValueKind == JsonValueKind.Object && entry.Value.TryGetProperty("key", out var key) && key.GetString() is { Length: > 0 } value) { token = value; break; }
+            }
+        }
+        catch (Exception exception) when (exception is JsonException or IOException) { }
+        if (token is null) { return ([], "Grok credential was unreadable."); }
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, "https://cli-chat-proxy.grok.com/v1/billing");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        try
+        {
+            using var response = await Http.SendAsync(request);
+            if ((int)response.StatusCode is 401 or 403) { return ([], "Grok sign-in has expired. Run grok once, or: grok login --oauth"); }
+            if (!response.IsSuccessStatusCode) { return ([], $"Grok billing returned HTTP {(int)response.StatusCode}."); }
+            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            var config = document.RootElement.GetProperty("config");
+            var limit = config.GetProperty("monthlyLimit").GetProperty("val").GetDouble();
+            var used = config.GetProperty("used").GetProperty("val").GetDouble();
+            if (limit <= 0) { return ([], "This Grok account reports no monthly allowance."); }
+            var percent = Math.Clamp(used / limit * 100, 0, 100);
+            var end = DateTimeOffset.Parse(config.GetProperty("billingPeriodEnd").GetString()!);
+            var start = DateTimeOffset.Parse(config.GetProperty("billingPeriodStart").GetString()!);
+            return ([new Snapshot("grok", DateTimeOffset.UtcNow, end, percent, 100 - percent, (end - start).TotalMinutes)], "ok");
+        }
+        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or JsonException or KeyNotFoundException or FormatException or InvalidOperationException) { return ([], "Grok billing could not be read."); }
+    }
+
+    /// <summary>Uses the official `agy usage --json` command, as the Mac app does. One reading per
+    /// window: the model group with the least remaining.</summary>
+    internal static async Task<(List<Snapshot> Snapshots, string Status)> FetchGeminiAsync()
+    {
+        var cli = ResolveAntigravity();
+        if (cli is null) { return ([], "Install the Antigravity CLI and sign in to check Gemini quota."); }
+        // Confirm the subcommand exists first, so an older CLI never receives "usage" as a model prompt.
+        var help = await RunAsync(cli, 5, "usage", "--help");
+        if (help is null || !help.Contains("Show account quota usage")) { return ([], "Update the Antigravity CLI to check Gemini quota."); }
+        var output = await RunAsync(cli, 20, "--log-file", "NUL", "usage", "--json");
+        if (output is null) { return ([], "Gemini quota could not be read. Check you are signed in to the Antigravity CLI."); }
+        try
+        {
+            using var document = JsonDocument.Parse(output);
+            var root = document.RootElement;
+            if (root.GetProperty("status").GetString() != "SUCCESS" || root.GetProperty("num_turns").GetInt32() != 0) { return ([], "Gemini quota reply was not a quota report."); }
+            var now = DateTimeOffset.UtcNow;
+            var buckets = root.GetProperty("command").GetProperty("data").GetProperty("groups").EnumerateArray()
+                .SelectMany(group => group.GetProperty("buckets").EnumerateArray())
+                .Select(bucket => (
+                    Window: bucket.GetProperty("window").GetString(),
+                    Remaining: bucket.TryGetProperty("remaining_fraction", out var f) && f.ValueKind == JsonValueKind.Number ? f.GetDouble() : -1,
+                    Reset: bucket.TryGetProperty("reset_time", out var r) && r.ValueKind == JsonValueKind.String && DateTimeOffset.TryParse(r.GetString(), out var parsed) && parsed > now ? parsed : (DateTimeOffset?)null))
+                // A past or missing reset is only trustworthy on an untouched bucket.
+                .Where(b => b.Remaining is >= 0 and <= 1 && (b.Reset is not null || b.Remaining >= 1))
+                .ToList();
+            var snapshots = new List<Snapshot>();
+            foreach (var (window, minutes) in new[] { ("5h", 300d), ("weekly", 10_080d) })
+            {
+                var matching = buckets.Where(b => b.Window == window).OrderBy(b => b.Remaining).ThenBy(b => b.Reset is null).ToList();
+                if (matching.Count == 0) { continue; }
+                var lowest = matching[0];
+                var used = (1 - lowest.Remaining) * 100;
+                snapshots.Add(new Snapshot("gemini", now, lowest.Reset ?? now.AddMinutes(minutes), used, 100 - used, minutes));
+            }
+            return snapshots.Count == 0 ? ([], "Antigravity reported no quota for this account.") : (snapshots, "ok");
+        }
+        catch (Exception exception) when (exception is JsonException or KeyNotFoundException or InvalidOperationException or FormatException) { return ([], "Gemini quota reply was unreadable."); }
+    }
+
+    private static string? ResolveAntigravity()
+    {
+        var folders = (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator).Where(f => f.Length > 0).ToList();
+        // winget updates PATH only for new sessions, so also look where it installs.
+        var packages = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "WinGet", "Packages");
+        if (Directory.Exists(packages)) { folders.AddRange(Directory.GetDirectories(packages, "Google.AntigravityCLI_*")); }
+        return folders.Select(f => Path.Combine(f, "agy.exe")).FirstOrDefault(File.Exists);
+    }
+
+    /// <summary>Standard output and error of a successful run, or null on failure or timeout.</summary>
+    private static async Task<string?> RunAsync(string file, int timeoutSeconds, params string[] arguments)
+    {
+        var start = new ProcessStartInfo(file) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = AppContext.BaseDirectory };
+        foreach (var argument in arguments) { start.ArgumentList.Add(argument); }
+        try
+        {
+            using var process = Process.Start(start)!;
+            process.StandardInput.Close();
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
+            var output = process.StandardOutput.ReadToEndAsync(cancellation.Token);
+            var error = process.StandardError.ReadToEndAsync(cancellation.Token);
+            try { await process.WaitForExitAsync(cancellation.Token); var text = await output; var rest = await error; return process.ExitCode == 0 ? text + (arguments.Contains("--help") ? rest : "") : null; }
+            catch (OperationCanceledException) { process.Kill(entireProcessTree: true); return null; }
+        }
+        catch (Exception exception) when (exception is System.ComponentModel.Win32Exception or IOException or InvalidOperationException) { return null; }
+    }
+
+    internal static void Append(string path, IEnumerable<Snapshot> snapshots)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using var writer = new StreamWriter(new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read), new UTF8Encoding(false));
+        foreach (var s in snapshots)
+        {
+            writer.WriteLine(JsonSerializer.Serialize(new { provider = s.Provider, timestamp = s.Timestamp, resetAt = s.ResetAt, usedPercent = s.UsedPercent, remainingPercent = s.RemainingPercent, windowDurationMins = s.WindowDurationMins }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
+        }
+    }
+}

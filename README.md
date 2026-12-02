@@ -14,6 +14,10 @@ brew install --cask Reservegauge/tap/reservegauge
 
 The official app supports macOS 13 Ventura or later on Apple Silicon and Intel.
 
+## Windows (preview)
+
+An early Windows 11 version shows what is left of your Codex, Claude Code, Grok and Google Antigravity quota in the taskbar. [Download the preview](https://github.com/Reservegauge/ReserveGauge/releases/tag/windows-v0.1.0-preview.1), unzip it and run `ReserveGauge.exe`. It is not code-signed yet, so Windows SmartScreen will warn before the first run. See [windows/README.md](windows/README.md) for setup, limits and how to build it.
+
 ## Build from source
 
 The [v1.0.133 source snapshot](https://github.com/Reservegauge/ReserveGauge/tree/v1.0.133-source) matches the app changes in the [signed release](https://github.com/Reservegauge/ReserveGauge/releases/tag/v1.0.133). The public build script creates a separate local app.
@@ -54,4 +58,4 @@ Report bugs and propose changes through [GitHub Issues](https://github.com/Reser
 
 ## Licence
 
-The macOS source is available under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) and the [Sparkle licence and third-party notices](LICENSES/Sparkle.txt).
+The source is available under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) and the [Sparkle licence and third-party notices](LICENSES/Sparkle.txt).

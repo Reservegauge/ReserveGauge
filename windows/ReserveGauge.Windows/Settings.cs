@@ -1,0 +1,91 @@
+using System.IO;
+using System.Text.Json;
+using Microsoft.Win32;
+
+namespace ReserveGauge.Windows;
+
+/// <summary>One quota provider: how it is named, drawn and connected.</summary>
+internal sealed record ProviderInfo(string Key, string Name, string ShortName, string Glyph, string Colour, string Source, string HowToConnect)
+{
+    internal static readonly ProviderInfo[] All =
+    [
+        new("codex", "Codex", "Codex", "◎", "22D3EE", "app-server", "Install the Codex app or CLI and sign in."),
+        new("claude", "Claude Code", "Claude", "✺", "F08A5D", "account", "Open Claude Code and sign in."),
+        new("grok", "Grok", "Grok", "⌀", "C7D0DB", "billing", "Run: grok login --oauth"),
+        new("gemini", "Google Antigravity", "Gemini", "✦", "A78BFA", "CLI", "Install the Antigravity CLI, run agy and sign in."),
+    ];
+}
+
+internal sealed class ProviderSettings
+{
+    public bool Enabled { get; set; } = true;
+    public bool OnDashboard { get; set; } = true;
+    public bool OnStrip { get; set; } = true;
+}
+
+/// <summary>Display choices, saved beside the snapshots. A missing or damaged file means defaults.</summary>
+internal sealed class AppSettings
+{
+    public bool ShowRemaining { get; set; } = true;
+    /// <summary>True: the strip shows each provider's longest window. False: its shortest.</summary>
+    public bool StripShowsLongWindow { get; set; } = true;
+    public Dictionary<string, ProviderSettings> Providers { get; set; } = new();
+
+    private static readonly string FilePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ReserveGauge", "settings.json");
+    internal static AppSettings Current { get; } = Load(FilePath);
+    internal static bool Exists => File.Exists(FilePath);
+
+    internal ProviderSettings For(string key)
+    {
+        if (!Providers.TryGetValue(key, out var value) || value is null) { Providers[key] = value = new ProviderSettings(); }
+        return value;
+    }
+
+    /// <summary>"76% left" or "24% used", following the user's choice.</summary>
+    internal double Meter(double used) => ShowRemaining ? 100 - used : used;
+    internal string Noun => ShowRemaining ? "left" : "used";
+
+    internal static AppSettings Load(string path)
+    {
+        try
+        {
+            if (File.Exists(path) && JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(path)) is { Providers: not null } saved) { return saved; }
+        }
+        catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException) { }
+        return new AppSettings();
+    }
+
+    /// <summary>False when the file could not be written.</summary>
+    internal bool Save() => Save(FilePath);
+
+    internal bool Save(string path)
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var temporary = path + ".tmp";
+            File.WriteAllText(temporary, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
+            File.Move(temporary, path, overwrite: true);
+            return true;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return false; }
+    }
+}
+
+/// <summary>The per-user Run entry is the record of "Start with Windows".</summary>
+internal static class Startup
+{
+    private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const string Name = "ReserveGauge";
+
+    internal static bool IsEnabled
+    {
+        get { using var key = Registry.CurrentUser.OpenSubKey(RunKey); return key?.GetValue(Name) is not null; }
+    }
+
+    internal static void Set(bool enabled)
+    {
+        using var key = Registry.CurrentUser.CreateSubKey(RunKey);
+        if (enabled) { key.SetValue(Name, $"\"{Environment.ProcessPath}\""); } else { key.DeleteValue(Name, throwOnMissingValue: false); }
+    }
+}
