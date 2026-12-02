@@ -16,19 +16,8 @@ internal static class ProviderFetcher
 
     internal static async Task<(List<Snapshot> Snapshots, string Status)> FetchClaudeAsync()
     {
-        var path = Path.Combine(Home, ".claude", ".credentials.json");
-        if (!File.Exists(path)) { return ([], "Claude Code is not signed in."); }
-        string token; DateTimeOffset expires;
-        try
-        {
-            using var document = JsonDocument.Parse(File.ReadAllText(path));
-            var oauth = document.RootElement.GetProperty("claudeAiOauth");
-            token = oauth.GetProperty("accessToken").GetString() ?? "";
-            expires = DateTimeOffset.FromUnixTimeMilliseconds(oauth.GetProperty("expiresAt").GetInt64());
-        }
-        catch (Exception exception) when (exception is JsonException or KeyNotFoundException or InvalidOperationException or IOException) { return ([], "Claude credential was unreadable."); }
-        // Claude Code owns token rotation. Refreshing here could invalidate its refresh token, so wait for it.
-        if (token.Length == 0 || expires <= DateTimeOffset.UtcNow.AddSeconds(60)) { return ([], "Claude token expired. Use Claude Code once to refresh it."); }
+        var (token, problem) = await ClaudeSignIn.TokenAsync(Path.Combine(Home, ".claude", ".credentials.json"), ClaudeSignIn.RenewWithClaudeCodeAsync, DateTimeOffset.UtcNow);
+        if (token is null) { return ([], problem); }
 
         using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.anthropic.com/api/oauth/usage");
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -140,10 +129,17 @@ internal static class ProviderFetcher
     }
 
     /// <summary>Standard output and error of a successful run, or null on failure or timeout.</summary>
-    private static async Task<string?> RunAsync(string file, int timeoutSeconds, params string[] arguments)
+    private static Task<string?> RunAsync(string file, int timeoutSeconds, params string[] arguments) => RunAsync(Command(file, arguments), timeoutSeconds);
+
+    internal static ProcessStartInfo Command(string file, params string[] arguments)
     {
         var start = new ProcessStartInfo(file) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = AppContext.BaseDirectory };
         foreach (var argument in arguments) { start.ArgumentList.Add(argument); }
+        return start;
+    }
+
+    internal static async Task<string?> RunAsync(ProcessStartInfo start, int timeoutSeconds)
+    {
         try
         {
             using var process = Process.Start(start)!;
@@ -151,7 +147,7 @@ internal static class ProviderFetcher
             using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
             var output = process.StandardOutput.ReadToEndAsync(cancellation.Token);
             var error = process.StandardError.ReadToEndAsync(cancellation.Token);
-            try { await process.WaitForExitAsync(cancellation.Token); var text = await output; var rest = await error; return process.ExitCode == 0 ? text + (arguments.Contains("--help") ? rest : "") : null; }
+            try { await process.WaitForExitAsync(cancellation.Token); var text = await output; var rest = await error; return process.ExitCode == 0 ? text + (start.ArgumentList.Contains("--help") ? rest : "") : null; }
             catch (OperationCanceledException) { process.Kill(entireProcessTree: true); return null; }
         }
         catch (Exception exception) when (exception is System.ComponentModel.Win32Exception or IOException or InvalidOperationException) { return null; }

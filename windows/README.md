@@ -22,7 +22,7 @@ with transparency effects switched off, show it solid.
 | Provider | What it needs |
 |---|---|
 | Codex | The Codex desktop app or CLI, signed in |
-| Claude Code | Claude Code, signed in. Expired tokens are renewed by using Claude Code |
+| Claude Code | The Claude Code command line, signed in once with `claude auth login`. After that you can work entirely in the Claude desktop app |
 | Grok | `grok login --oauth` |
 | Google Antigravity | Antigravity CLI 1.5.22 or later, signed in with `agy` |
 
@@ -30,7 +30,9 @@ with transparency effects switched off, show it solid.
 
 Each provider is read with the sign-in already on your PC. The Claude and Grok
 tokens are sent only to that provider's own usage endpoint. Codex and Antigravity
-are read through their own CLIs. ReserveGauge does not store or log credentials,
+are read through their own CLIs. Claude's sign-in lapses every few hours; when it
+does, ReserveGauge runs `claude -p /usage` in the background so Claude Code renews
+it, without a model request. ReserveGauge does not store or log credentials,
 and has no analytics. Readings and settings stay in `%LOCALAPPDATA%\ReserveGauge`.
 
 ## Limits of the preview
