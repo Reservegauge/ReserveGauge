@@ -29,7 +29,9 @@ public static class Program
 
         tray.DoubleClick += (_, _) => Show(dashboard);
         var strip = new StripWindow();
-        strip.Clicked += (_, _) => Show(dashboard);
+        // A second click on the readings puts the dashboard away again.
+        strip.Clicked += (_, _) => { if (dashboard.IsVisible) { dashboard.Hide(); } else { Show(dashboard); } };
+        strip.ContextMenu = CreateStripMenu(application, dashboard);
         dashboard.TrayTextChanged += (_, text) => { tray.Text = text; strip.Update(dashboard.ReadSnapshots()); };
         strip.Update(dashboard.ReadSnapshots());
         strip.Show();
@@ -49,10 +51,35 @@ public static class Program
     {
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add("Open", null, (_, _) => Show(dashboard));
+        menu.Items.Add("Settings", null, (_, _) => ShowSettings(dashboard));
         menu.Items.Add("Refresh", null, async (_, _) => await dashboard.RefreshCodexAsync());
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("Exit", null, (_, _) => application.ExitThread());
         return menu;
+    }
+
+    /// <summary>The right-click menu on the taskbar readings; the same choices as the tray icon's.</summary>
+    private static System.Windows.Controls.ContextMenu CreateStripMenu(Forms.ApplicationContext application, DashboardWindow dashboard)
+    {
+        var menu = new System.Windows.Controls.ContextMenu();
+        void Add(string label, Action chosen)
+        {
+            var item = new System.Windows.Controls.MenuItem { Header = label };
+            item.Click += (_, _) => chosen();
+            menu.Items.Add(item);
+        }
+        Add("Open", () => Show(dashboard));
+        Add("Settings", () => ShowSettings(dashboard));
+        Add("Refresh", () => _ = dashboard.RefreshAsync(force: true));
+        menu.Items.Add(new System.Windows.Controls.Separator());
+        Add("Exit", application.ExitThread);
+        return menu;
+    }
+
+    private static void ShowSettings(DashboardWindow dashboard)
+    {
+        dashboard.OpenSettings();
+        Show(dashboard);
     }
 
     private static void Show(Window window)

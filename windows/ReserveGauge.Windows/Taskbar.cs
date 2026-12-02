@@ -32,6 +32,9 @@ internal static class Taskbar
         return Place(screen, barRect, tray, strip, FullScreenAppInFront(screen, own));
     }
 
+    /// <summary>The primary taskbar's height in device pixels, or null when there is none.</summary>
+    internal static int? Height() => FindWindow("Shell_TrayWnd", null) is var bar && bar != 0 && TryRect(bar, out var rect) ? rect.Height : null;
+
     private static bool FullScreenAppInFront(Rectangle screen, nint own)
     {
         var front = GetForegroundWindow();

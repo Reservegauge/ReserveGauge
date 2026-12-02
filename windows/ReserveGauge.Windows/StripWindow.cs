@@ -18,7 +18,15 @@ public sealed class StripWindow : Window
         WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize; AllowsTransparency = true;
         Background = Media.Brushes.Transparent; ShowInTaskbar = false; Topmost = true; ShowActivated = false;
         SizeToContent = SizeToContent.WidthAndHeight;
-        Content = new Border { Background = new Media.SolidColorBrush(Media.Color.FromArgb(0x01, 0, 0, 0)), Padding = new Thickness(6, 0, 6, 0), Child = cells };
+        // An all-but-invisible fill takes clicks between and around the readings; hovering lights it
+        // like any other taskbar button.
+        var idle = new Media.SolidColorBrush(Media.Color.FromArgb(0x01, 0, 0, 0));
+        var hover = Theme.Brush("1FFFFFFF");
+        cells.VerticalAlignment = VerticalAlignment.Center;
+        var surface = new Border { Background = idle, CornerRadius = new CornerRadius(6), Padding = new Thickness(6, 0, 6, 0), Cursor = System.Windows.Input.Cursors.Hand, Child = cells };
+        surface.MouseEnter += (_, _) => surface.Background = hover;
+        surface.MouseLeave += (_, _) => surface.Background = idle;
+        Content = surface;
         MouseLeftButtonUp += (_, _) => Clicked?.Invoke(this, EventArgs.Empty);
         SizeChanged += (_, _) => Place();
         Loaded += (_, _) => Dispatcher.BeginInvoke(Place, DispatcherPriority.ContextIdle);
@@ -71,6 +79,8 @@ public sealed class StripWindow : Window
     {
         if (PresentationSource.FromVisual(this)?.CompositionTarget is not { } target) { return; }
         var content = (FrameworkElement)Content;
+        // As tall as the taskbar, so there is no dead band above or below the readings.
+        if (Taskbar.Height() is { } bar) { content.Height = target.TransformFromDevice.Transform(new System.Windows.Point(0, bar)).Y; }
         content.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
         var pixels = target.TransformToDevice.Transform(new System.Windows.Point(content.DesiredSize.Width, content.DesiredSize.Height));
         var spot = Taskbar.Locate(new System.Drawing.Size((int)Math.Ceiling(pixels.X), (int)Math.Ceiling(pixels.Y)), new WindowInteropHelper(this).Handle);
@@ -78,6 +88,7 @@ public sealed class StripWindow : Window
         var position = target.TransformFromDevice.Transform(new System.Windows.Point(found.X, found.Y));
         Left = position.X; Top = position.Y;
         Visibility = Visibility.Visible;
-        Topmost = false; Topmost = true;
+        // Raising the strip while its menu is open would draw it over the menu.
+        if (ContextMenu?.IsOpen != true) { Topmost = false; Topmost = true; }
     }
 }

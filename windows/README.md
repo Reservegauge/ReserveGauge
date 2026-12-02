@@ -10,8 +10,12 @@ download is not code-signed, so Windows SmartScreen will warn before first run.
 ## Run it
 
 Download `ReserveGauge-Windows-preview.zip`, unzip it and run `ReserveGauge.exe`.
-Nothing else needs installing. Click the strip in the taskbar for the dashboard;
-the sliders button opens settings, including Start with Windows.
+Nothing else needs installing. Click the readings in the taskbar to open the
+dashboard and click them again to close it. Right-click them for a menu. The
+sliders button opens settings, including Start with Windows.
+
+The dashboard is see-through on Windows 11 22H2 or later. Older builds, and PCs
+with transparency effects switched off, show it solid.
 
 ## Connect providers
 

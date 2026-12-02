@@ -9,13 +9,16 @@ namespace ReserveGauge.Windows;
 internal static class Theme
 {
     internal static readonly Media.Brush Window = Brush("F2121316");
-    internal static readonly Media.Brush Card = Brush("12FFFFFF");
-    internal static readonly Media.Brush Stroke = Brush("17FFFFFF");
+    /// <summary>Laid over the acrylic blur: dark enough to keep text readable on a bright desktop.</summary>
+    internal static readonly Media.Brush Tint = Brush("2E0B0C10");
+    /// <summary>Cards and edges catch light from above, so they read as sheets of glass.</summary>
+    internal static readonly Media.Brush Card = Sheen("24FFFFFF", "0CFFFFFF", "12FFFFFF");
+    internal static readonly Media.Brush Stroke = Sheen("52FFFFFF", "12FFFFFF", "24FFFFFF");
     internal static readonly Media.Brush Divider = Brush("1AFFFFFF");
     internal static readonly Media.Brush Track = Brush("14FFFFFF");
     internal static readonly Media.Brush Text = Brush("F2FFFFFF");
-    internal static readonly Media.Brush Secondary = Brush("9EFFFFFF");
-    internal static readonly Media.Brush Tertiary = Brush("80FFFFFF");
+    internal static readonly Media.Brush Secondary = Brush("C4FFFFFF");
+    internal static readonly Media.Brush Tertiary = Brush("A6FFFFFF");
     internal static readonly Media.Brush Safe = Brush("4DCC8C");
     internal static readonly Media.Brush Watch = Brush("F2BF4D");
     internal static readonly Media.Brush Risky = Brush("F5804D");
@@ -27,6 +30,17 @@ internal static class Theme
     internal static Media.SolidColorBrush Brush(string hex)
     {
         var brush = new Media.SolidColorBrush((Media.Color)Media.ColorConverter.ConvertFromString($"#{hex}")!);
+        brush.Freeze();
+        return brush;
+    }
+
+    private static Media.Brush Sheen(string top, string middle, string bottom)
+    {
+        static Media.Color Colour(string hex) => (Media.Color)Media.ColorConverter.ConvertFromString($"#{hex}")!;
+        var brush = new Media.LinearGradientBrush { StartPoint = new System.Windows.Point(0, 0), EndPoint = new System.Windows.Point(0.35, 1) };
+        brush.GradientStops.Add(new Media.GradientStop(Colour(top), 0));
+        brush.GradientStops.Add(new Media.GradientStop(Colour(middle), 0.55));
+        brush.GradientStops.Add(new Media.GradientStop(Colour(bottom), 1));
         brush.Freeze();
         return brush;
     }

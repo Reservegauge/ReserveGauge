@@ -29,8 +29,9 @@ public sealed class DashboardWindow : Window
         Resources.MergedDictionaries.Add(Theme.Resources);
         Title = "ReserveGauge";
         Width = 420; Height = Math.Min(720, SystemParameters.WorkArea.Height - 24);
-        ShowInTaskbar = false; WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize;
-        AllowsTransparency = true; Background = Media.Brushes.Transparent; Foreground = Theme.Text;
+        // On top while open, like a popover: it can never be open but buried, so one click always closes it.
+        ShowInTaskbar = false; Topmost = true; WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize;
+        Background = Media.Brushes.Transparent; Foreground = Theme.Text;
         FontFamily = new Media.FontFamily("Segoe UI Variable Text, Segoe UI"); UseLayoutRounding = true;
         Loaded += (_, _) => { Left = SystemParameters.WorkArea.Right - ActualWidth - 12; Top = SystemParameters.WorkArea.Bottom - ActualHeight - 12; };
         KeyDown += (_, e) =>
@@ -47,7 +48,16 @@ public sealed class DashboardWindow : Window
         scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = body };
         Grid.SetRow(scroll, 1); root.Children.Add(scroll);
         var footer = BuildFooter(); Grid.SetRow(footer, 2); root.Children.Add(footer);
-        Content = new Border { Background = Theme.Window, BorderBrush = Theme.Stroke, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(14), Child = root };
+        var surface = new Border { Child = root };
+        Content = surface;
+        Glass.Attach(this, blurred =>
+        {
+            // Blurred: a light tint, and Windows draws the rounded edge. Solid: the app draws both.
+            surface.Background = blurred ? Theme.Tint : Theme.Window;
+            surface.BorderBrush = Theme.Stroke;
+            surface.BorderThickness = new Thickness(blurred ? 0 : 1);
+            surface.CornerRadius = new CornerRadius(blurred ? 0 : 14);
+        });
         Render();
     }
 
@@ -95,6 +105,8 @@ public sealed class DashboardWindow : Window
 
     private void Publish() => TrayTextChanged?.Invoke(this, CurrentTrayText());
 
+    internal void OpenSettings() => ShowSettings(true);
+
     private void ShowSettings(bool show)
     {
         showingSettings = show;
@@ -132,11 +144,11 @@ public sealed class DashboardWindow : Window
 
     private UIElement BuildHeader()
     {
-        var row = new DockPanel { LastChildFill = true };
-        var actions = new StackPanel { Orientation = Orientation.Horizontal };
-        DockPanel.SetDock(actions, Dock.Right);
+        // One cell: the buttons sit right, and the name centres on the whole header, not the space left over.
+        var row = new Grid();
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HAlign.Right };
         row.Children.Add(actions);
-        var title = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var title = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = showingSettings ? HAlign.Left : HAlign.Center };
         row.Children.Add(title);
         if (showingSettings)
         {
@@ -148,10 +160,10 @@ public sealed class DashboardWindow : Window
         else
         {
             title.Children.Add(new TextBlock { Text = "", FontFamily = Theme.Icons, FontSize = 16, Foreground = Theme.Accent, Margin = new Thickness(0, 0, 9, 0), VerticalAlignment = VerticalAlignment.Center });
-            var words = new StackPanel();
-            words.Children.Add(Theme.Label("ReserveGauge", 15, Theme.Text, bold: true));
-            words.Children.Add(Theme.Label("AI coding range meter", 11, Theme.Tertiary));
-            title.Children.Add(words);
+            var name = Theme.Label("ReserveGauge", 15, Theme.Text, bold: true);
+            // Room below the baseline, or the layout trims the descender at 150% scaling.
+            name.Padding = new Thickness(0, 0, 0, 2);
+            title.Children.Add(name);
             actions.Children.Add(Theme.IconButton("", "Refresh", () => _ = RefreshAsync(force: true)));
             actions.Children.Add(Theme.IconButton("", "Settings", () => ShowSettings(true)));
         }
