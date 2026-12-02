@@ -32,6 +32,7 @@ public sealed class DashboardWindow : Window
         // On top while open, like a popover: it can never be open but buried, so one click always closes it.
         ShowInTaskbar = false; Topmost = true; WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize;
         Background = Media.Brushes.Transparent; Foreground = Theme.Text;
+        Taskbar.KeepOutOfAltTab(this);
         FontFamily = new Media.FontFamily("Segoe UI Variable Text, Segoe UI"); UseLayoutRounding = true;
         Loaded += (_, _) => { Left = SystemParameters.WorkArea.Right - ActualWidth - 12; Top = SystemParameters.WorkArea.Bottom - ActualHeight - 12; };
         KeyDown += (_, e) =>

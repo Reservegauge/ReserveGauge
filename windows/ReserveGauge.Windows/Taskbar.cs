@@ -35,6 +35,17 @@ internal static class Taskbar
     /// <summary>The primary taskbar's height in device pixels, or null when there is none.</summary>
     internal static int? Height() => FindWindow("Shell_TrayWnd", null) is var bar && bar != 0 && TryRect(bar, out var rect) ? rect.Height : null;
 
+    /// <summary>The strip and dashboard belong to the taskbar, not the app switcher. Hiding a window from the
+    /// taskbar is not enough to keep it out of Alt+Tab; marking it a tool window is. Call before it is shown.</summary>
+    internal static void KeepOutOfAltTab(System.Windows.Window window) => window.SourceInitialized += (_, _) =>
+    {
+        var handle = new System.Windows.Interop.WindowInteropHelper(window).Handle;
+        _ = SetWindowLongPtr(handle, ExtendedStyle, (GetWindowLongPtr(handle, ExtendedStyle) | ToolWindow) & ~AppWindow);
+    };
+
+    private const int ExtendedStyle = -20;
+    private const nint ToolWindow = 0x80, AppWindow = 0x40000;
+
     private static bool FullScreenAppInFront(Rectangle screen, nint own)
     {
         var front = GetForegroundWindow();
@@ -59,5 +70,7 @@ internal static class Taskbar
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern nint FindWindowEx(nint parent, nint after, string className, string? title);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(nint window, out Rect rect);
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] private static extern nint GetWindowLongPtr(nint window, int index);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] private static extern nint SetWindowLongPtr(nint window, int index, nint value);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(nint window, StringBuilder name, int capacity);
 }

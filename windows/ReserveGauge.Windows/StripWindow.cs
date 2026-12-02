@@ -18,6 +18,7 @@ public sealed class StripWindow : Window
         WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize; AllowsTransparency = true;
         Background = Media.Brushes.Transparent; ShowInTaskbar = false; Topmost = true; ShowActivated = false;
         SizeToContent = SizeToContent.WidthAndHeight;
+        Taskbar.KeepOutOfAltTab(this);
         // An all-but-invisible fill takes clicks between and around the readings; hovering lights it
         // like any other taskbar button.
         var idle = new Media.SolidColorBrush(Media.Color.FromArgb(0x01, 0, 0, 0));
