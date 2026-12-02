@@ -94,13 +94,27 @@ public sealed class DashboardWindow : Window
         var now = DateTimeOffset.UtcNow;
         if (!force && lastRead.TryGetValue(provider, out var last) && now - last < every) { return; }
         lastRead[provider] = now;
-        var (snapshots, message) = await fetch();
-        if (snapshots.Count > 0) { ProviderFetcher.Append(snapshotsPath, snapshots); message = ""; }
-        else if (message == "ok") { message = ""; }
-        notes[provider] = message;
+        try
+        {
+            var (snapshots, message) = await fetch();
+            if (snapshots.Count > 0 && AppSettings.Current.For(provider).Enabled)
+            {
+                ProviderFetcher.AppendReport(snapshotsPath, snapshots);
+                message = "";
+            }
+            notes[provider] = message == "ok" ? "" : message;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
+            or InvalidOperationException or ArgumentException)
+        {
+            notes[provider] = "Quota refresh could not complete. Try again.";
+        }
     }
 
-    internal IReadOnlyList<Snapshot> ReadSnapshots() => SnapshotReader.Read(snapshotsPath);
+    private IReadOnlyList<Snapshot> cachedSnapshots = [];
+
+    internal IReadOnlyList<Snapshot> ReadSnapshots() =>
+        cachedSnapshots = SnapshotReader.Read(snapshotsPath, cachedSnapshots);
 
     public string CurrentTrayText() => Forecast.TrayText(ReadSnapshots());
 
@@ -127,7 +141,7 @@ public sealed class DashboardWindow : Window
         else
         {
             var shown = ProviderInfo.All.Where(p => AppSettings.Current.For(p.Key) is { Enabled: true, OnDashboard: true }).ToList();
-            foreach (var provider in shown) { body.Children.Add(ProviderCard(provider, QuotaWindow.For(provider.Key, snapshots))); }
+            foreach (var provider in shown) { body.Children.Add(ProviderCard(provider, QuotaWindow.For(provider.Key, snapshots), snapshots.Any(s => s.Provider == provider.Key))); }
             if (shown.Count == 0) { body.Children.Add(Theme.CardOf(Theme.Label("No providers on the dashboard. Open settings to add one.", 12, Theme.Secondary))); }
         }
         Publish();
@@ -183,7 +197,7 @@ public sealed class DashboardWindow : Window
         return new Border { BorderBrush = Theme.Divider, BorderThickness = new Thickness(0, 1, 0, 0), Padding = new Thickness(16, 8, 14, 8), Child = row };
     }
 
-    private Border ProviderCard(ProviderInfo provider, IReadOnlyList<QuotaWindow> windows)
+    private Border ProviderCard(ProviderInfo provider, IReadOnlyList<QuotaWindow> windows, bool hasHistory)
     {
         var panel = new StackPanel();
         var top = new DockPanel();
@@ -206,9 +220,22 @@ public sealed class DashboardWindow : Window
         panel.Children.Add(top);
 
         if (notes.TryGetValue(provider.Key, out var note) && note.Length > 0) { panel.Children.Add(Spaced(Theme.Label(note, 11, Theme.Secondary), 8)); }
-        else if (windows.Count == 0) { panel.Children.Add(Spaced(Theme.Label("Waiting for first reading.", 11, Theme.Secondary), 8)); }
+        else if (windows.Count == 0) { panel.Children.Add(Spaced(Theme.Label(hasHistory ? "Awaiting quota refresh." : "Waiting for first reading.", 11, Theme.Secondary), 8)); }
+        var idle = windows.MaxBy(w => w.Latest.Timestamp)?.Latest.IdleWindows ?? [];
+        foreach (var minutes in idle.Where(m => m < 1_440)) { AddIdleWindow(panel, minutes); }
         foreach (var window in windows) { AddWindow(panel, window); }
+        foreach (var minutes in idle.Where(m => m >= 1_440)) { AddIdleWindow(panel, minutes); }
         return Theme.CardOf(panel);
+    }
+
+    private static void AddIdleWindow(StackPanel panel, double minutes)
+    {
+        var line = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 12, 0, 0) };
+        var label = Theme.Label(minutes < 1_440 ? $"{minutes / 60:0}h" : $"{minutes / 1_440:0}d", 11, Theme.Secondary);
+        label.Width = 48;
+        line.Children.Add(label);
+        line.Children.Add(Theme.Label("No active window", 11, Theme.Secondary));
+        panel.Children.Add(line);
     }
 
     private static void AddWindow(StackPanel panel, QuotaWindow window)

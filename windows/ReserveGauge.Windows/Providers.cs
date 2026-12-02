@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
-using System.Text;
 using System.Text.Json;
 
 namespace ReserveGauge.Windows;
@@ -27,20 +26,47 @@ internal static class ProviderFetcher
             using var response = await Http.SendAsync(request);
             if (!response.IsSuccessStatusCode) { return ([], $"Claude usage returned HTTP {(int)response.StatusCode}."); }
             using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-            var now = DateTimeOffset.UtcNow; var snapshots = new List<Snapshot>();
-            Add(document.RootElement, "five_hour", 300, now, snapshots);
-            Add(document.RootElement, "seven_day", 10_080, now, snapshots);
-            return snapshots.Count == 0 ? ([], "Claude usage had an unrecognised shape.") : (snapshots, "ok");
+            var snapshots = ParseClaudeUsage(document.RootElement, DateTimeOffset.UtcNow);
+            if (snapshots.Count > 0) { return (snapshots, "ok"); }
+            return ([], IsAllIdle(document.RootElement) ? "No active Claude usage window." : "Claude usage had an unrecognised shape.");
         }
         catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or JsonException) { return ([], "Claude usage could not be reached."); }
+    }
 
-        static void Add(JsonElement root, string key, double minutes, DateTimeOffset now, List<Snapshot> into)
+    internal static List<Snapshot> ParseClaudeUsage(JsonElement root, DateTimeOffset now)
+    {
+        if (root.ValueKind != JsonValueKind.Object) { return []; }
+        var snapshots = new List<Snapshot>();
+        var idle = new List<double>();
+        foreach (var (key, minutes) in ClaudeWindows)
         {
-            if (!root.TryGetProperty(key, out var window) || window.ValueKind != JsonValueKind.Object || !window.TryGetProperty("utilization", out var u) || !u.TryGetDouble(out var used)) { return; }
-            used = Math.Clamp(used, 0, 100);
-            var reset = window.TryGetProperty("resets_at", out var r) && r.ValueKind == JsonValueKind.String && DateTimeOffset.TryParse(r.GetString(), out var parsed) ? parsed : now.AddMinutes(minutes);
-            into.Add(new Snapshot("claude", now, reset, used, 100 - used, minutes));
+            if (!root.TryGetProperty(key, out var window) || window.ValueKind == JsonValueKind.Null) { continue; }
+            if (IsIdle(window)) { idle.Add(minutes); continue; }
+            if (window.ValueKind != JsonValueKind.Object
+                || !window.TryGetProperty("utilization", out var u) || u.ValueKind != JsonValueKind.Number
+                || !u.TryGetDouble(out var used) || used is < 0 or > 100 || !double.IsFinite(used)
+                || !window.TryGetProperty("resets_at", out var r) || r.ValueKind != JsonValueKind.String
+                || !DateTimeOffset.TryParse(r.GetString(), out var reset)) { return []; }
+            snapshots.Add(new Snapshot("claude", now, reset, used, 100 - used, minutes));
         }
+        return idle.Count == 0 ? snapshots : snapshots.Select(snapshot => snapshot with { IdleWindows = idle.ToArray() }).ToList();
+    }
+
+    private static readonly (string Key, double Minutes)[] ClaudeWindows = [("five_hour", 300), ("seven_day", 10_080)];
+
+    /// <summary>A window nobody has started yet: nothing used and no reset time. As on the Mac, it is
+    /// inactive, not a fault in the rest of the report.</summary>
+    private static bool IsIdle(JsonElement window) =>
+        window.ValueKind == JsonValueKind.Object
+        && window.TryGetProperty("utilization", out var used) && used.ValueKind == JsonValueKind.Number && used.GetDouble() == 0
+        && (!window.TryGetProperty("resets_at", out var reset) || reset.ValueKind == JsonValueKind.Null);
+
+    private static bool IsAllIdle(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object) { return false; }
+        var present = ClaudeWindows.Select(w => root.TryGetProperty(w.Key, out var window) ? window : default)
+            .Where(window => window.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null)).ToList();
+        return present.Count > 0 && present.All(IsIdle);
     }
 
     internal static async Task<(List<Snapshot> Snapshots, string Status)> FetchGrokAsync()
@@ -101,9 +127,8 @@ internal static class ProviderFetcher
                 .Select(bucket => (
                     Window: bucket.GetProperty("window").GetString(),
                     Remaining: bucket.TryGetProperty("remaining_fraction", out var f) && f.ValueKind == JsonValueKind.Number ? f.GetDouble() : -1,
-                    Reset: bucket.TryGetProperty("reset_time", out var r) && r.ValueKind == JsonValueKind.String && DateTimeOffset.TryParse(r.GetString(), out var parsed) && parsed > now ? parsed : (DateTimeOffset?)null))
-                // A past or missing reset is only trustworthy on an untouched bucket.
-                .Where(b => b.Remaining is >= 0 and <= 1 && (b.Reset is not null || b.Remaining >= 1))
+                    Reset: bucket.TryGetProperty("reset_time", out var r) && r.ValueKind == JsonValueKind.String && DateTimeOffset.TryParse(r.GetString(), out var parsed) ? parsed : (DateTimeOffset?)null))
+                .Where(b => b.Remaining is >= 0 and <= 1 && b.Reset is { } reset && reset > now)
                 .ToList();
             var snapshots = new List<Snapshot>();
             foreach (var (window, minutes) in new[] { ("5h", 300d), ("weekly", 10_080d) })
@@ -112,7 +137,7 @@ internal static class ProviderFetcher
                 if (matching.Count == 0) { continue; }
                 var lowest = matching[0];
                 var used = (1 - lowest.Remaining) * 100;
-                snapshots.Add(new Snapshot("gemini", now, lowest.Reset ?? now.AddMinutes(minutes), used, 100 - used, minutes));
+                snapshots.Add(new Snapshot("gemini", now, lowest.Reset!.Value, used, 100 - used, minutes));
             }
             return snapshots.Count == 0 ? ([], "Antigravity reported no quota for this account.") : (snapshots, "ok");
         }
@@ -133,8 +158,13 @@ internal static class ProviderFetcher
 
     internal static ProcessStartInfo Command(string file, params string[] arguments)
     {
-        var start = new ProcessStartInfo(file) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = AppContext.BaseDirectory };
-        foreach (var argument in arguments) { start.ArgumentList.Add(argument); }
+        var start = CliLaunch.Create(file, arguments);
+        start.UseShellExecute = false;
+        start.CreateNoWindow = true;
+        start.RedirectStandardInput = true;
+        start.RedirectStandardOutput = true;
+        start.RedirectStandardError = true;
+        start.WorkingDirectory = AppContext.BaseDirectory;
         return start;
     }
 
@@ -153,13 +183,11 @@ internal static class ProviderFetcher
         catch (Exception exception) when (exception is System.ComponentModel.Win32Exception or IOException or InvalidOperationException) { return null; }
     }
 
-    internal static void Append(string path, IEnumerable<Snapshot> snapshots)
+    internal static void AppendReport(string path, List<Snapshot> snapshots)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        using var writer = new StreamWriter(new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read), new UTF8Encoding(false));
-        foreach (var s in snapshots)
-        {
-            writer.WriteLine(JsonSerializer.Serialize(new { provider = s.Provider, timestamp = s.Timestamp, resetAt = s.ResetAt, usedPercent = s.UsedPercent, remainingPercent = s.RemainingPercent, windowDurationMins = s.WindowDurationMins }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
-        }
+        var windows = snapshots.Select(snapshot => snapshot.WindowDurationMins).Distinct().ToArray();
+        var options = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+        QuotaHistoryFile.Append(path, snapshots.Select(snapshot =>
+            JsonSerializer.Serialize(snapshot with { ReportedWindows = windows }, options)));
     }
 }

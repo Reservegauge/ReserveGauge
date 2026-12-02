@@ -34,7 +34,7 @@ function New-UsageSnapshot {
 
     if ($null -eq $Window -or $null -eq $Window.used_percentage) { return $null }
     try { $used = [double]$Window.used_percentage } catch { return $null }
-    if ($used -lt 0 -or $used -gt 100) { return $null }
+    if (-not [double]::IsFinite($used) -or $used -lt 0 -or $used -gt 100) { return $null }
 
     $resetAt = Get-ResetTimestamp $Window.resets_at
     if ($null -eq $resetAt) { return $null }
@@ -61,6 +61,7 @@ function New-UsageSnapshot {
         planType             = $null
         rateLimitReachedType = $null
         source               = 'claude.statusline'
+        historyLock          = 1
         sourceConfidence     = 'high'
     }
 }
@@ -73,8 +74,25 @@ function Write-Snapshots {
     [System.IO.Directory]::CreateDirectory($directory) | Out-Null
     $lines = ($Snapshots | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 4 }) -join [Environment]::NewLine
     $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($lines + [Environment]::NewLine)
-    $stream = [System.IO.FileStream]::new($SnapshotPath, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
-    try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+    $lease = $null
+    for ($attempt = 0; $attempt -lt 15 -and $null -eq $lease; $attempt++) {
+        try {
+            $lease = [System.IO.FileStream]::new("$SnapshotPath.lock", [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        } catch [System.IO.IOException] {
+            Start-Sleep -Milliseconds 20
+        }
+    }
+    if ($null -eq $lease) { return }
+    try {
+        $stream = [System.IO.FileStream]::new($SnapshotPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::Read)
+        try {
+            if ($stream.Length -gt 0) {
+                $stream.Seek(-1, [System.IO.SeekOrigin]::End) | Out-Null
+                if ($stream.ReadByte() -ne 10) { $stream.WriteByte(10) }
+            }
+            $stream.Write($bytes, 0, $bytes.Length)
+        } finally { $stream.Dispose() }
+    } finally { $lease.Dispose() }
 }
 
 try {
@@ -87,7 +105,8 @@ try {
     $snapshots = @(
         New-UsageSnapshot -WindowKind 'fiveHour' -WindowDurationMins 300 -Window $rateLimits.five_hour -Payload $payload
         New-UsageSnapshot -WindowKind 'sevenDay' -WindowDurationMins 10080 -Window $rateLimits.seven_day -Payload $payload
-    | Where-Object { $null -ne $_ })
+    ) | Where-Object { $null -ne $_ }
+    $snapshots = @($snapshots)
     Write-Snapshots $snapshots
 
     $parts = @()

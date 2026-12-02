@@ -1,6 +1,7 @@
 using System.Drawing;
 using System.IO;
 using ReserveGauge.Windows;
+using System.Text.Json;
 
 // Dependency-free checks. Run: dotnet run --project windows/ReserveGauge.Tests
 var failures = 0;
@@ -16,11 +17,39 @@ var steady = Forecast.Assess([At(1_200, 20), At(0, 22)]);
 Check("slow burn over 20 hours is safe", steady.Status == PaceStatus.Safe && steady.ProjectedUsed is > 33 and < 35);
 Check("fast burn projects running out", Forecast.Assess([At(60, 40), At(0, 50)]) is { Status: PaceStatus.Risky, HoursToLimit: > 4.9 and < 5.1 });
 // 50% used burning 10% an hour: out in 5 hours, 115 hours before a reset 5 days away.
-Check("the run-out line says how early", Forecast.RunOut(QuotaWindow.For("codex", [At(60, 40), At(0, 50)])[0]) is { } early && early.EndsWith("· 4d 19h early", StringComparison.Ordinal));
-Check("no run-out line when the quota lasts", Forecast.RunOut(QuotaWindow.For("codex", [At(1_200, 20), At(0, 22)])[0]) is null);
+Check("the run-out line says how early", Forecast.RunOut(QuotaWindow.For("codex", [At(60, 40), At(0, 50)], now)[0]) is { } early && early.EndsWith("· 4d 19h early", StringComparison.Ordinal));
+Check("no run-out line when the quota lasts", Forecast.RunOut(QuotaWindow.For("codex", [At(1_200, 20), At(0, 22)], now)[0]) is null);
 Check("readings from the previous quota window are ignored", Forecast.Assess([At(60, 90, now.AddMinutes(-30)), At(0, 2)]).Status == PaceStatus.NoData);
 Check("an exhausted quota is limited", Forecast.Assess([At(0, 100)]).Status == PaceStatus.Limited);
-Check("a window the provider stopped reporting is dropped", QuotaWindow.For("codex", [At(600, 5, window: 300), At(0, 25)]).Count == 1);
+Check("a window the provider stopped reporting is dropped", QuotaWindow.For("codex", [At(600, 5, window: 300), At(0, 25)], now).Count == 1);
+
+Check("an expired exhausted reading does not reach the taskbar or dashboard",
+    QuotaWindow.For("codex", [At(1, 100, now, 300)], now).Count == 0);
+var session = At(1, 90, now.AddHours(2), 300);
+var weekly = At(0, 25) with { ReportedWindows = [10_080] };
+Check("a complete weekly-only report removes five-hour quota immediately",
+    QuotaWindow.For("codex", [session, weekly], now).Single().Latest.WindowDurationMins == 10_080);
+var restoredSession = session with { Timestamp = now.AddSeconds(1), ReportedWindows = [300, 10_080] };
+Check("a new complete report can restore five-hour quota",
+    QuotaWindow.For("codex", [session, weekly, restoredSession], now.AddSeconds(1)).Count == 2);
+
+using var claudeWeekly = JsonDocument.Parse("""{"five_hour":null,"seven_day":{"utilization":20,"resets_at":"2030-01-01T00:00:00Z"}}""");
+using var claudeBroken = JsonDocument.Parse("""{"five_hour":{"utilization":null},"seven_day":{"utilization":20,"resets_at":"2030-01-01T00:00:00Z"}}""");
+Check("Claude weekly-only and malformed-window responses are distinct",
+    ProviderFetcher.ParseClaudeUsage(claudeWeekly.RootElement, now).Single().WindowDurationMins == 10_080
+    && ProviderFetcher.ParseClaudeUsage(claudeBroken.RootElement, now).Count == 0);
+// The provider reports a window nobody has started as nothing used with no reset time.
+using var claudeIdle = JsonDocument.Parse("""{"five_hour":{"utilization":0,"resets_at":null},"seven_day":{"utilization":20,"resets_at":"2030-01-01T00:00:00Z"}}""");
+using var claudeUsedNoReset = JsonDocument.Parse("""{"five_hour":{"utilization":5,"resets_at":null},"seven_day":{"utilization":20,"resets_at":"2030-01-01T00:00:00Z"}}""");
+Check("an idle Claude five-hour window keeps the weekly quota",
+    ProviderFetcher.ParseClaudeUsage(claudeIdle.RootElement, now) is [{ WindowDurationMins: 10_080, IdleWindows: [300] }]);
+Check("used Claude quota with no reset time is still rejected",
+    ProviderFetcher.ParseClaudeUsage(claudeUsedNoReset.RootElement, now).Count == 0);
+Check("Claude renewal accepts a successful zero-turn report only",
+    ClaudeSignIn.IsUsageReport("""{"is_error":false,"num_turns":0}""")
+    && !ClaudeSignIn.IsUsageReport("""{"is_error":false,"num_turns":1}""")
+    && !ClaudeSignIn.IsUsageReport("""{"is_error":true,"num_turns":0}""")
+    && !ClaudeSignIn.IsUsageReport("{}"));
 
 var folder = Directory.CreateTempSubdirectory("reservegauge-tests-").FullName;
 try
@@ -31,6 +60,44 @@ try
     History.Compact(history, now, whenLargerThan: 0);
     var kept = SnapshotReader.Read(history).Select(s => s.UsedPercent).ToArray();
     Check("history keeps recent readings, one an hour when older, nothing past two weeks", kept.SequenceEqual([3d, 4d, 5d]));
+
+    var cached = SnapshotReader.Read(history);
+    using (var lease = QuotaHistoryFile.TryLock(history) ?? throw new IOException("Fixture lock unavailable."))
+    {
+        History.Compact(history, now.AddDays(30), whenLargerThan: 0);
+        Check("a busy history reader returns the last complete snapshot",
+            ReferenceEquals(SnapshotReader.Read(history, cached), cached));
+    }
+    Check("compaction skips a busy writer without deleting rows", SnapshotReader.Read(history).Count == 3);
+    File.AppendAllText(history, "{unfinished");
+    History.Compact(history, now.AddDays(30), whenLargerThan: 0);
+    Check("compaction preserves a partial final record", File.ReadAllText(history).EndsWith("{unfinished"));
+    ProviderFetcher.AppendReport(history, [weekly]);
+    Check("the next report is readable after a partial append", SnapshotReader.Read(history).Count == 4);
+    var idlePath = Path.Combine(folder, "idle.ndjson");
+    ProviderFetcher.AppendReport(idlePath, ProviderFetcher.ParseClaudeUsage(claudeIdle.RootElement, now));
+    Check("an idle window is remembered with its report",
+        QuotaWindow.For("claude", SnapshotReader.Read(idlePath), now) is [{ Latest.IdleWindows: [300] }]);
+    Check("a complete report survives the history format",
+        SnapshotReader.Read(history).Last().ReportedWindows?.SequenceEqual([10_080d]) == true);
+    if (OperatingSystem.IsWindows())
+    {
+        var shim = Path.Combine(folder, "fixture launcher.cmd");
+        File.WriteAllText(shim, "@echo off\r\necho %~1\r\n");
+        Check("native process wrapper launches an npm-style command shim",
+            (await ProviderFetcher.RunAsync(ProviderFetcher.Command(shim, "shim-ok"), 5))?.Trim() == "shim-ok");
+    }
+
+    var bridgeHistory = Path.Combine(folder, "bridge.ndjson");
+    string BridgeLine(double minutesAgo, bool locked) => Line(At(minutesAgo, 30) with { Provider = "claude" })[..^1]
+        + (locked ? ",\"historyLock\":1" : "") + ",\"source\":\"claude.statusline\"}";
+    File.WriteAllLines(bridgeHistory, [BridgeLine(21 * 1440, false)]);
+    History.Compact(bridgeHistory, now, whenLargerThan: 0);
+    Check("history compaction waits for an older bridge to upgrade", SnapshotReader.Read(bridgeHistory).Count == 1);
+    QuotaHistoryFile.Append(bridgeHistory, [BridgeLine(1, true)]);
+    History.Compact(bridgeHistory, now, whenLargerThan: 0);
+    Check("history compaction resumes after a coordinated bridge reading",
+        SnapshotReader.Read(bridgeHistory).Single().BridgeUsesLock == true);
 
     var settings = Path.Combine(folder, "settings.json");
     File.WriteAllText(settings, "{ damaged");

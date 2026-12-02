@@ -16,7 +16,7 @@ The official app supports macOS 13 Ventura or later on Apple Silicon and Intel.
 
 ## Windows (preview)
 
-An early Windows 11 version shows what is left of your Codex, Claude Code, Grok and Google Antigravity quota in the taskbar. [Download the preview](https://github.com/Reservegauge/ReserveGauge/releases/tag/windows-v0.1.4-preview.1), unzip it and run `ReserveGauge.exe`. It is not code-signed yet, so Windows SmartScreen will warn before the first run. See [windows/README.md](windows/README.md) for setup, limits and how to build it.
+An early Windows 11 version shows what is left of your Codex, Claude Code, Grok and Google Antigravity quota in the taskbar. [Download the preview](https://github.com/Reservegauge/ReserveGauge/releases/tag/windows-v0.1.5-preview.1), unzip it and run `ReserveGauge.exe`. It is not code-signed yet, so Windows SmartScreen will warn before the first run. See [windows/README.md](windows/README.md) for setup, limits and how to build it.
 
 ## Build from source
 

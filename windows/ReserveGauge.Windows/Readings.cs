@@ -4,7 +4,7 @@ using System.Text.Json;
 
 namespace ReserveGauge.Windows;
 
-internal sealed record Snapshot(string Provider, DateTimeOffset Timestamp, DateTimeOffset ResetAt, double UsedPercent, double RemainingPercent, double WindowDurationMins)
+internal sealed record Snapshot(string Provider, DateTimeOffset Timestamp, DateTimeOffset ResetAt, double UsedPercent, double RemainingPercent, double WindowDurationMins, double[]? ReportedWindows = null, bool? BridgeUsesLock = null, double[]? IdleWindows = null)
 { internal string WindowLabel => WindowDurationMins < 1_440 ? $"{Math.Round(WindowDurationMins / 60):0}h" : $"{Math.Round(WindowDurationMins / 1_440):0}d"; }
 
 internal enum PaceStatus { NoData, Safe, Watch, Risky, LimitLikely, Limited }
@@ -15,16 +15,22 @@ internal sealed record ForecastAssessment(PaceStatus Status, double? ProjectedUs
 /// <summary>One quota window of one provider: its latest reading and where it is heading.</summary>
 internal sealed record QuotaWindow(Snapshot Latest, ForecastAssessment Forecast)
 {
-    /// <summary>Windows the provider still reports, shortest first. A window missing from recent reads is dropped.</summary>
-    internal static IReadOnlyList<QuotaWindow> For(string provider, IEnumerable<Snapshot> snapshots)
+    /// <summary>Only active windows in the latest complete provider report are current.</summary>
+    internal static IReadOnlyList<QuotaWindow> For(string provider, IEnumerable<Snapshot> snapshots, DateTimeOffset? now = null)
     {
+        var current = now ?? DateTimeOffset.UtcNow;
         var mine = snapshots.Where(s => s.Provider == provider).ToList();
         if (mine.Count == 0) { return []; }
+        var report = mine.Where(s => s.ReportedWindows is not null).MaxBy(s => s.Timestamp);
         var newest = mine.Max(s => s.Timestamp);
         return mine.GroupBy(s => s.WindowDurationMins)
-            .Where(g => newest - g.Max(s => s.Timestamp) < TimeSpan.FromHours(2))
-            .OrderBy(g => g.Key)
-            .Select(g => new QuotaWindow(g.MaxBy(s => s.Timestamp)!, ReserveGauge.Windows.Forecast.Assess(g)))
+            .Select(series => (Latest: series.MaxBy(s => s.Timestamp)!, Series: series))
+            .Where(item => item.Latest.ResetAt > current
+                && (report is null
+                    ? newest - item.Latest.Timestamp < TimeSpan.FromHours(2)
+                    : report.ReportedWindows!.Contains(item.Latest.WindowDurationMins)))
+            .OrderBy(item => item.Latest.WindowDurationMins)
+            .Select(item => new QuotaWindow(item.Latest, ReserveGauge.Windows.Forecast.Assess(item.Series)))
             .ToList();
     }
 }
@@ -91,19 +97,38 @@ internal static class History
     {
         try
         {
-            var file = new FileInfo(path);
-            if (!file.Exists || file.Length <= whenLargerThan) { return; }
+            if (!File.Exists(path)) { return; }
+            using var lease = QuotaHistoryFile.TryLock(path);
+            if (lease is null) { return; }
             var recent = new List<(DateTimeOffset At, string Line)>();
             var hourly = new Dictionary<(string, double, long), (DateTimeOffset At, string Line)>();
-            foreach (var line in File.ReadLines(path))
+            (DateTimeOffset At, bool Locked)? bridge = null;
+            using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
-                if (SnapshotReader.Parse(line) is not { } reading) { continue; }
-                var age = now - reading.Timestamp;
-                if (age <= TimeSpan.FromDays(2)) { recent.Add((reading.Timestamp, line)); continue; }
-                if (age > TimeSpan.FromDays(14)) { continue; }
-                var slot = (reading.Provider, reading.WindowDurationMins, reading.Timestamp.ToUnixTimeSeconds() / 3600);
-                if (!hourly.TryGetValue(slot, out var kept) || reading.Timestamp >= kept.At) { hourly[slot] = (reading.Timestamp, line); }
+                if (file.Length <= whenLargerThan) { return; }
+                file.Seek(-1, SeekOrigin.End);
+                if (file.ReadByte() != '\n') { return; }
+                file.Position = 0;
+                using var reader = new StreamReader(file);
+                while (reader.ReadLine() is { } line)
+                {
+                    if (SnapshotReader.Parse(line) is not { } reading) { continue; }
+                    if (reading.BridgeUsesLock is { } locked && (bridge is null || reading.Timestamp >= bridge.Value.At))
+                    {
+                        bridge = (reading.Timestamp, locked);
+                    }
+                    var age = now - reading.Timestamp;
+                    if (age <= TimeSpan.FromDays(2)) { recent.Add((reading.Timestamp, line)); continue; }
+                    if (age > TimeSpan.FromDays(14)) { continue; }
+                    var slot = (reading.Provider, reading.WindowDurationMins, reading.Timestamp.ToUnixTimeSeconds() / 3600);
+                    if (!hourly.TryGetValue(slot, out var kept) || reading.Timestamp >= kept.At) { hourly[slot] = (reading.Timestamp, line); }
+                }
             }
+            // A separately installed legacy status-line bridge does not take the lease.
+            // Leave its history alone until the updated bridge has written a reading.
+            if (bridge is { Locked: false }) { return; }
+            // Windows needs the data handle closed before replacement. The separate
+            // writer lock is still held until the replacement has completed.
             var temporary = path + ".tmp";
             File.WriteAllLines(temporary, hourly.Values.Concat(recent).OrderBy(r => r.At).Select(r => r.Line));
             File.Move(temporary, path, overwrite: true);
@@ -115,10 +140,26 @@ internal static class History
 
 internal static class SnapshotReader
 {
-    internal static IReadOnlyList<Snapshot> Read(string path)
+    internal static IReadOnlyList<Snapshot> Read(string path, IReadOnlyList<Snapshot>? fallback = null)
     {
-        if (!File.Exists(path)) { return []; }
-        return File.ReadLines(path).Select(Parse).OfType<Snapshot>().ToList();
+        try
+        {
+            if (!File.Exists(path)) { return []; }
+            using var lease = QuotaHistoryFile.TryLock(path);
+            if (lease is not null)
+            {
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                using var reader = new StreamReader(stream);
+                var snapshots = new List<Snapshot>();
+                while (reader.ReadLine() is { } line)
+                {
+                    if (Parse(line) is { } reading) { snapshots.Add(reading); }
+                }
+                return snapshots;
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+        return fallback ?? [];
     }
 
     /// <summary>Null for anything that is not a complete reading from a known provider.</summary>
@@ -132,13 +173,27 @@ internal static class SnapshotReader
                 && Text(root, "provider") is { } provider && ProviderInfo.All.Any(p => p.Key == provider)
                 && DateTimeOffset.TryParse(Text(root, "timestamp"), out var timestamp)
                 && DateTimeOffset.TryParse(Text(root, "resetAt"), out var resetAt)
-                && Number(root, "usedPercent") is { } used
-                && Number(root, "remainingPercent") is { } remaining
-                && Number(root, "windowDurationMins") is { } duration
-                ? new Snapshot(provider, timestamp, resetAt, used, remaining, duration)
+                && Number(root, "usedPercent") is >= 0 and <= 100 and { } used
+                && Number(root, "remainingPercent") is >= 0 and <= 100 and { } remaining
+                && Number(root, "windowDurationMins") is > 0 and { } duration && double.IsFinite(duration)
+                ? new Snapshot(provider, timestamp, resetAt, used, remaining, duration, Windows(root, "reportedWindows"),
+                    Text(root, "source") == "claude.statusline" ? Number(root, "historyLock") == 1 : null, Windows(root, "idleWindows"))
                 : null;
         }
         catch (JsonException) { return null; }
+
+        static double[]? Windows(JsonElement root, string name)
+        {
+            if (!root.TryGetProperty(name, out var value) || value.ValueKind != JsonValueKind.Array) { return null; }
+            var windows = new List<double>();
+            foreach (var window in value.EnumerateArray())
+            {
+                if (window.ValueKind != JsonValueKind.Number || !window.TryGetDouble(out var minutes)
+                    || !double.IsFinite(minutes) || minutes <= 0) { return null; }
+                windows.Add(minutes);
+            }
+            return windows.Count == 0 ? null : windows.ToArray();
+        }
 
         static string? Text(JsonElement root, string name) => root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
         static double? Number(JsonElement root, string name) => root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var n) ? n : null;

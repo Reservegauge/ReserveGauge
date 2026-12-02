@@ -14,7 +14,7 @@ internal static class ClaudeSignIn
     private static DateTimeOffset lastAttempt = DateTimeOffset.MinValue;
 
     /// <summary>A usable access token, or null with the reason to show. <paramref name="renew"/> returns
-    /// false when there is no Claude Code to ask.</summary>
+    /// true only when Claude Code returns a successful zero-turn usage result.</summary>
     internal static async Task<(string? Token, string Problem)> TokenAsync(string credentials, Func<Task<bool>> renew, DateTimeOffset now)
     {
         if (!File.Exists(credentials)) { return (null, "Claude Code is not signed in."); }
@@ -23,7 +23,7 @@ internal static class ClaudeSignIn
         const string signInAgain = "Claude sign-in could not be renewed. Run claude auth login once.";
         if (now - lastAttempt < RetryAfter) { return (null, signInAgain); }
         lastAttempt = now;
-        if (!await renew()) { return (null, "Install Claude Code so ReserveGauge can keep the sign-in fresh."); }
+        if (!await renew()) { return (null, signInAgain); }
         return Read(credentials, now, out _) is { } renewed ? (renewed, "") : (null, signInAgain);
     }
 
@@ -40,15 +40,31 @@ internal static class ClaudeSignIn
             readable = true;
             return string.IsNullOrEmpty(token) || expires <= now.AddSeconds(60) ? null : token;
         }
-        catch (Exception exception) when (exception is JsonException or KeyNotFoundException or InvalidOperationException or IOException or FormatException) { readable = false; return null; }
+        catch (Exception exception) when (exception is JsonException or KeyNotFoundException or InvalidOperationException or IOException or FormatException or ArgumentOutOfRangeException) { readable = false; return null; }
     }
 
     internal static async Task<bool> RenewWithClaudeCodeAsync()
     {
         if (Resolve() is not { } cli) { return false; }
-        // /usage is answered by Claude Code itself. No user settings, hooks, MCP servers or saved session.
-        await ProviderFetcher.RunAsync(Isolated(ProviderFetcher.Command(cli, "-p", "/usage", "--output-format", "json", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "")), 60);
-        return true;
+        // An incompatible CLI must not perform tool actions in this background process.
+        var start = ProviderFetcher.Command(cli, "-p", "/usage", "--output-format", "json",
+            "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "", "--tools", "");
+        return IsUsageReport(await ProviderFetcher.RunAsync(Isolated(start), 60));
+    }
+
+    internal static bool IsUsageReport(string? output)
+    {
+        if (output is null) { return false; }
+        try
+        {
+            using var document = JsonDocument.Parse(output);
+            var root = document.RootElement;
+            return root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("is_error", out var error) && error.ValueKind == JsonValueKind.False
+                && root.TryGetProperty("num_turns", out var turns) && turns.ValueKind == JsonValueKind.Number
+                && turns.TryGetInt32(out var count) && count == 0;
+        }
+        catch (JsonException) { return false; }
     }
 
     /// <summary>Drops variables a surrounding Claude session leaves behind, which would point the command at

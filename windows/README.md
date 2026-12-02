@@ -31,8 +31,9 @@ with transparency effects switched off, show it solid.
 Each provider is read with the sign-in already on your PC. The Claude and Grok
 tokens are sent only to that provider's own usage endpoint. Codex and Antigravity
 are read through their own CLIs. Claude's sign-in lapses every few hours; when it
-does, ReserveGauge runs `claude -p /usage` in the background so Claude Code renews
-it, without a model request. ReserveGauge does not store or log credentials,
+does, ReserveGauge asks Claude Code for its usage report in the background.
+Renewal requires a successful zero-turn report and a current sign-in.
+ReserveGauge does not store or log credentials,
 and has no analytics. Readings and settings stay in `%LOCALAPPDATA%\ReserveGauge`.
 
 ## Limits of the preview
@@ -56,3 +57,9 @@ dotnet run --project windows/ReserveGauge.Tests
 ```
 
 The second command runs the checks and writes the download to `windows/dist/`.
+
+If you configured the optional Claude status-line bridge yourself, update it to
+the copy in this checkout before running it alongside this preview. The app
+pauses compaction when the latest bridge reading came from an older script.
+
+See [Windows QA](QA.md) for the Windows 11 release checks.

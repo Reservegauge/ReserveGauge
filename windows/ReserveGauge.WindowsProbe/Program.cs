@@ -1,6 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
-using System.Text;
+using ReserveGauge.Windows;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -26,8 +26,16 @@ public static class ProbeProgram
                 return 2;
             }
 
-            SnapshotStore.Append(options.OutputPath, snapshots);
-            Console.WriteLine($"Wrote {snapshots.Count} redacted Codex snapshot(s) to {options.OutputPath}");
+            var lines = snapshots.Select(snapshot => JsonSerializer.Serialize(snapshot, JsonOptions)).ToArray();
+            if (options.OutputPath is null)
+            {
+                foreach (var line in lines) { Console.WriteLine(line); }
+            }
+            else
+            {
+                QuotaHistoryFile.Append(options.OutputPath, lines);
+                Console.WriteLine($"Wrote {snapshots.Count} redacted Codex snapshot(s).");
+            }
             return 0;
         }
         catch (OperationCanceledException)
@@ -40,6 +48,11 @@ public static class ProbeProgram
             Console.Error.WriteLine(exception.Message);
             return 4;
         }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine("Codex quota history could not be accessed.");
+            return 6;
+        }
         catch (JsonException)
         {
             Console.Error.WriteLine("Codex returned an unreadable rate-limit payload.");
@@ -47,13 +60,11 @@ public static class ProbeProgram
         }
     }
 
-    private sealed record ProbeOptions(string OutputPath, string? FixturePath)
+    private sealed record ProbeOptions(string? OutputPath, string? FixturePath)
     {
         internal static ProbeOptions Parse(string[] args)
         {
-            var output = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "ReserveGauge", "snapshots.ndjson");
+            string? output = null;
             string? fixture = null;
 
             for (var index = 0; index < args.Length; index++)
@@ -74,7 +85,12 @@ public static class ProbeProgram
                 }
             }
 
-            return new ProbeOptions(Path.GetFullPath(output), fixture is null ? null : Path.GetFullPath(fixture));
+            if (fixture is null)
+            {
+                output ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "ReserveGauge", "snapshots.ndjson");
+            }
+            return new ProbeOptions(output is null ? null : Path.GetFullPath(output), fixture is null ? null : Path.GetFullPath(fixture));
         }
     }
 
@@ -96,17 +112,13 @@ public static class ProbeProgram
     {
         internal static async Task<List<UsageSnapshot>> ReadSnapshotsAsync()
         {
-            using var process = new Process {
-                StartInfo = new ProcessStartInfo {
-                    FileName = ResolveCodex(),
-                    Arguments = "app-server",
-                    RedirectStandardInput = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                }
-            };
+            var start = CliLaunch.Create(ResolveCodex(), "app-server");
+            start.RedirectStandardInput = true;
+            start.RedirectStandardOutput = true;
+            start.RedirectStandardError = true;
+            start.UseShellExecute = false;
+            start.CreateNoWindow = true;
+            using var process = new Process { StartInfo = start };
 
             try
             {
@@ -150,18 +162,6 @@ public static class ProbeProgram
                         }
                         continue;
                     }
-
-                    if (root.TryGetProperty("method", out var method)
-                        && method.ValueKind == JsonValueKind.String
-                        && method.ValueEquals("account/rateLimits/updated")
-                        && root.TryGetProperty("params", out var parameters))
-                    {
-                        var snapshots = CodexRateLimits.Parse(parameters);
-                        if (snapshots.Count > 0)
-                        {
-                            return snapshots;
-                        }
-                    }
                 }
             }
             finally
@@ -203,35 +203,48 @@ public static class ProbeProgram
                 return [];
             }
 
-            var bucket = root;
-            if (bucket.TryGetProperty("rateLimits", out var rateLimits))
+            var now = DateTimeOffset.UtcNow;
+            if (root.TryGetProperty("rateLimits", out var top))
             {
-                bucket = rateLimits;
+                var primary = ParseAccountBucket(top, now);
+                if (primary.Count > 0) { return primary; }
             }
+            if (root.TryGetProperty("rateLimitsByLimitId", out var byLimit)
+                && byLimit.ValueKind == JsonValueKind.Object
+                && byLimit.TryGetProperty("codex", out var account))
+            {
+                return ParseAccountBucket(account, now);
+            }
+            return ParseAccountBucket(root, now);
+        }
 
-            if (bucket.ValueKind != JsonValueKind.Object)
+        private static List<UsageSnapshot> ParseAccountBucket(JsonElement bucket, DateTimeOffset now)
+        {
+            if (bucket.ValueKind != JsonValueKind.Object) { return []; }
+            if (bucket.TryGetProperty("limitId", out var id) && id.ValueKind == JsonValueKind.String
+                && !id.ValueEquals("codex")) { return []; }
+
+            var snapshots = new List<UsageSnapshot>();
+            if (!AddWindow(bucket, "primary", now, snapshots) || !AddWindow(bucket, "secondary", now, snapshots))
             {
                 return [];
             }
-
-            var snapshots = new List<UsageSnapshot>();
-            AddWindow(bucket, "primary", snapshots);
-            AddWindow(bucket, "secondary", snapshots);
-            return snapshots;
+            var windows = snapshots.Select(snapshot => snapshot.WindowDurationMins).Distinct().ToArray();
+            return snapshots.Select(snapshot => snapshot with { ReportedWindows = windows }).ToList();
         }
 
-        private static void AddWindow(JsonElement bucket, string name, List<UsageSnapshot> snapshots)
+        private static bool AddWindow(JsonElement bucket, string name, DateTimeOffset now, List<UsageSnapshot> snapshots)
         {
-            if (!bucket.TryGetProperty(name, out var window)
-                || window.ValueKind != JsonValueKind.Object
+            if (!bucket.TryGetProperty(name, out var window) || window.ValueKind == JsonValueKind.Null) { return true; }
+            if (window.ValueKind != JsonValueKind.Object
                 || !window.TryGetProperty("usedPercent", out var usedValue)
                 || usedValue.ValueKind != JsonValueKind.Number
                 || !usedValue.TryGetDouble(out var used)
-                || used is < 0 or > 100
+                || !double.IsFinite(used) || used is < 0 or > 100
                 || !window.TryGetProperty("resetsAt", out var resetValue)
                 || !TryReadTimestamp(resetValue, out var resetAt))
             {
-                return;
+                return false;
             }
 
             var duration = window.TryGetProperty("windowDurationMins", out var durationValue)
@@ -239,14 +252,14 @@ public static class ProbeProgram
                 && durationValue.TryGetDouble(out var parsedDuration)
                 ? parsedDuration
                 : 0;
-            if (duration <= 0)
+            if (!double.IsFinite(duration) || duration <= 0)
             {
-                return;
+                return false;
             }
 
             snapshots.Add(new UsageSnapshot(
                 Provider: "codex",
-                Timestamp: DateTimeOffset.UtcNow,
+                Timestamp: now,
                 WindowKind: duration <= 720 ? "fiveHour" : duration <= 20_160 ? "sevenDay" : "unknown",
                 UsedPercent: used,
                 RemainingPercent: Math.Max(0, 100 - used),
@@ -254,6 +267,7 @@ public static class ProbeProgram
                 WindowDurationMins: duration,
                 Source: "codex.app-server",
                 SourceConfidence: "high"));
+            return true;
         }
 
         private static bool TryReadTimestamp(JsonElement value, out DateTimeOffset timestamp)
@@ -261,25 +275,15 @@ public static class ProbeProgram
             timestamp = default;
             if (value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var raw))
             {
-                timestamp = raw > 5_000_000_000 ? DateTimeOffset.FromUnixTimeMilliseconds(raw) : DateTimeOffset.FromUnixTimeSeconds(raw);
-                return true;
+                try
+                {
+                    timestamp = raw > 5_000_000_000 ? DateTimeOffset.FromUnixTimeMilliseconds(raw) : DateTimeOffset.FromUnixTimeSeconds(raw);
+                    return true;
+                }
+                catch (ArgumentOutOfRangeException) { return false; }
             }
 
             return value.ValueKind == JsonValueKind.String && DateTimeOffset.TryParse(value.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out timestamp);
-        }
-    }
-
-    private static class SnapshotStore
-    {
-        internal static void Append(string path, IEnumerable<UsageSnapshot> snapshots)
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            using var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read, 4096, FileOptions.WriteThrough);
-            using var writer = new StreamWriter(stream, new UTF8Encoding(false));
-            foreach (var snapshot in snapshots)
-            {
-                writer.WriteLine(JsonSerializer.Serialize(snapshot, JsonOptions));
-            }
         }
     }
 
@@ -294,6 +298,8 @@ public static class ProbeProgram
         string Source,
         string SourceConfidence)
     {
+        public double[] ReportedWindows { get; init; } = [];
+
         [JsonPropertyName("id")]
         public Guid Id { get; init; } = Guid.NewGuid();
     }
