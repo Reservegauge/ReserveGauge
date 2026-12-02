@@ -16,7 +16,7 @@ The official app supports macOS 13 Ventura or later on Apple Silicon and Intel.
 
 ## Build from source
 
-The [v1.0.132 source snapshot](https://github.com/Reservegauge/ReserveGauge/tree/v1.0.132-source) matches the app changes in the [signed release](https://github.com/Reservegauge/ReserveGauge/releases/tag/v1.0.132). The public build script creates a separate local app.
+The [v1.0.133 source snapshot](https://github.com/Reservegauge/ReserveGauge/tree/v1.0.133-source) matches the app changes in the [signed release](https://github.com/Reservegauge/ReserveGauge/releases/tag/v1.0.133). The public build script creates a separate local app.
 
 Use macOS with Xcode 26 or later selected in `xcode-select`. SwiftPM uses the Sparkle version pinned in `Package.resolved`.
 

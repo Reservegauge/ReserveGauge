@@ -26,10 +26,10 @@ enum MenuBarDisplayMode: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .iconOnly: return "Just the gauge icon, no text. Narrowest."
         case .auto: return "Percentages when healthy, switches to a status word when at risk."
-        case .compact: return "Each provider's figure, labelled — e.g. C 28% · Cl 42% (C = Codex, Cl = Claude). Window follows the setting below."
+        case .compact: return "Shows a labelled quota percentage for each provider with readings."
         case .forecast: return "A status word for the worst provider: Safe / Watch / Risky, or “1h left”."
-        case .providerFocus: return "One provider's 5h then weekly — e.g. Codex 28% · 7d 61%."
-        case .minimal: return "Narrowest with numbers: each provider's figure, slash-separated and unlabelled — e.g. 28/42 = Codex 28%, Claude 42%. (Window and left/used follow the settings below.)"
+        case .providerFocus: return "Shows one provider’s five-hour and weekly readings when available."
+        case .minimal: return "Shows quota figures separated by slashes, in the order listed in the preview."
         }
     }
 

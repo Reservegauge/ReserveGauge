@@ -18,7 +18,7 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     providersSection
                     displaySection
-                    menuBarSection
+                    generalSection
                     forecastSection
                     notificationsSection
                     if SourceDistribution.allowsBundledIntegrations {
@@ -84,12 +84,12 @@ struct SettingsView: View {
         section("Display") {
             let settings = state.settings
             if settings.trackedDisplayProviders.isEmpty {
-                Text("Enable a provider above to choose where its quota appears.")
+                Text("Enable a provider to choose where its quota appears.")
                     .foregroundStyle(Theme.textSecondary)
             } else {
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
                     GridRow {
-                        Text("Provider cards")
+                        Text("Provider")
                         Text("Dashboard").gridColumnAlignment(.center)
                         Text("Menu bar").gridColumnAlignment(.center)
                     }
@@ -106,12 +106,26 @@ struct SettingsView: View {
                     }
                 }
                 .padding(.vertical, 3)
-                if settings.menuBarProviders.contains(.antigravity) {
-                    Text("Antigravity shows the lowest remaining quota across model groups.")
-                        .font(.system(size: 10))
+            }
+
+            Divider().overlay(Theme.divider)
+            menuBarPreview
+            if settings.menuBarDisplayMode.showsText && settings.menuBarProviders.isEmpty {
+                Text("Select a provider in the Menu bar column to show its quota.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            DisclosureGroup {
+                menuBarDisplayControls
+            } label: {
+                HStack {
+                    Text("Menu bar options")
+                    Spacer()
+                    Text(settings.menuBarDisplayMode.label)
+                        .font(.system(size: 11))
                         .foregroundStyle(Theme.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
+                .accessibilityElement(children: .combine)
             }
 
             DisclosureGroup("Dashboard sections") {
@@ -130,6 +144,9 @@ struct SettingsView: View {
                 .frame(height: 230)
                 .background(Theme.divider.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
             }
+
+            Toggle("Show quota remaining", isOn: $state.settings.showRemaining)
+                .help("When off, quota bars and numbers show usage.")
         }
     }
 
@@ -159,65 +176,80 @@ struct SettingsView: View {
         }
     }
 
-    private var menuBarSection: some View {
-        section("Menu bar") {
-            Picker("Display mode", selection: $state.settings.menuBarDisplayMode) {
-                ForEach(MenuBarDisplayMode.allCases) { Text($0.label).tag($0) }
-            }
-            .pickerStyle(.menu)
-
-            Text(state.settings.menuBarDisplayMode.detail)
-                .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            // Live preview of exactly what the menu bar will show.
+    private var menuBarPreview: some View {
+        let mode = state.settings.menuBarDisplayMode
+        let menuStatus = MenuBarTitleBuilder.status(state: state)
+        let preview = MenuBarTitleBuilder.presentation(state: state)
+        return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                Text("Quota preview")
-                    .font(.system(size: 11)).foregroundStyle(Theme.textTertiary)
+                Text("Menu bar preview")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.textSecondary)
                 Spacer()
                 HStack(spacing: 4) {
-                    Image(systemName: MenuBarTitleBuilder.symbol(for: MenuBarTitleBuilder.status(state: state)))
-                        .foregroundStyle(Theme.color(for: MenuBarTitleBuilder.status(state: state)))
-                    let title = MenuBarTitleBuilder.title(state: state)
-                    if !title.isEmpty {
-                        Text(title).font(.system(size: 12, weight: .medium).monospacedDigit())
+                    Image(systemName: MenuBarTitleBuilder.symbol(for: menuStatus))
+                    if !preview.title.isEmpty {
+                        Text(preview.title).font(.system(size: 12, weight: .medium).monospacedDigit())
                     }
                 }
                 .foregroundStyle(Theme.textPrimary)
                 .padding(.horizontal, 8).padding(.vertical, 4)
-                .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 6))
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(mode.showsText ? "Menu bar preview, \(preview.title)" : "Menu bar preview, icon only")
+            .accessibilityAddTraits(.isStaticText)
 
-            // Which window the numeric modes report (5-hour vs weekly).
-            if [.minimal, .compact, .auto].contains(state.settings.menuBarDisplayMode) {
-                Picker("Window", selection: $state.settings.menuBarWindow) {
-                    Text("5-hour").tag(WindowKind.fiveHour)
-                    Text("Weekly").tag(WindowKind.sevenDay)
-                }
-                .pickerStyle(.menu)
-            }
-
-            // Which provider the focused modes use.
-            if state.settings.menuBarDisplayMode == .providerFocus,
-               !state.settings.menuBarProviders.isEmpty {
-                Picker("Show provider", selection: Binding(
-                    get: { state.settings.selectedMenuBarProvider },
-                    set: { state.settings.menuBarFocusedProvider = $0 }
-                )) {
-                    ForEach(state.settings.menuBarProviders) { Text($0.name).tag(Optional($0)) }
-                }
-                .pickerStyle(.menu)
-            }
-
-            if state.settings.menuBarDisplayMode.showsText && state.settings.menuBarProviders.isEmpty {
-                Text("Select providers for the menu bar under Display.")
+            if preview.title.hasPrefix("AI ") {
+                Text(["AI = ReserveGauge", preview.providerKey].compactMap { $0 }.joined(separator: " · "))
+                    .font(.system(size: 10))
                     .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Text("Icon only stays visible on a crowded or notched menu bar.")
-                .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
-            Toggle("Show remaining (reserve)", isOn: $state.settings.showRemaining)
-            Text("On: shows what's left (e.g. 98%), like Codex. Off: shows used.")
-                .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
+        }
+    }
+
+    @ViewBuilder
+    private var menuBarDisplayControls: some View {
+        let mode = state.settings.menuBarDisplayMode
+        Picker("Menu bar mode", selection: $state.settings.menuBarDisplayMode) {
+            ForEach(MenuBarDisplayMode.allCases) { Text($0.label).tag($0) }
+        }
+        .pickerStyle(.menu)
+
+        Text(mode.detail)
+            .font(.system(size: 10))
+            .foregroundStyle(Theme.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+        if [.minimal, .compact, .auto].contains(mode) {
+            Picker("Menu bar window", selection: $state.settings.menuBarWindow) {
+                Text("5-hour").tag(WindowKind.fiveHour)
+                Text("Weekly").tag(WindowKind.sevenDay)
+            }
+            .pickerStyle(.menu)
+        }
+
+        if mode == .providerFocus, !state.settings.menuBarProviders.isEmpty {
+            Picker("Show provider", selection: Binding(
+                get: { state.settings.selectedMenuBarProvider },
+                set: { state.settings.menuBarFocusedProvider = $0 }
+            )) {
+                ForEach(state.settings.menuBarProviders) { Text($0.name).tag(Optional($0)) }
+            }
+            .pickerStyle(.menu)
+        }
+
+        if mode.showsText && state.settings.menuBarProviders.contains(.antigravity) {
+            Text("For each window, Antigravity uses the lowest quota remaining across model groups.")
+                .font(.system(size: 10))
+                .foregroundStyle(Theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var generalSection: some View {
+        section("General") {
             Toggle("Show spend in £ (GBP)", isOn: $state.settings.currencyGBP)
             Text("Estimated spend uses approximate token prices; off shows $ (USD).")
                 .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)

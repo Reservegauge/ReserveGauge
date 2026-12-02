@@ -17,6 +17,10 @@ enum AntigravityUsage: Equatable, Sendable {
         let reset: Date?
         var id: Window { window }
 
+        func isCurrent(at date: Date) -> Bool {
+            reset.map { $0 > date } ?? true
+        }
+
         enum Window: String, Decodable, CaseIterable, Sendable {
             case fiveHour = "5h"
             case weekly
@@ -80,7 +84,7 @@ enum AntigravityUsage: Equatable, Sendable {
     func lowestRemaining(in window: Bucket.Window, now: Date = Date()) -> Double? {
         guard case .current(let groups) = self else { return nil }
         return groups.flatMap(\.buckets).filter {
-            $0.window == window && ($0.reset.map { $0 > now } ?? true)
+            $0.window == window && $0.isCurrent(at: now)
         }.map(\.remaining).min()
     }
 

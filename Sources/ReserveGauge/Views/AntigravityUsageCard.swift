@@ -5,6 +5,7 @@ struct AntigravityUsageCard: View {
     let showRemaining: Bool
 
     var body: some View {
+        let now = Date()
         Card {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Google Antigravity")
@@ -26,8 +27,14 @@ struct AntigravityUsageCard: View {
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(Theme.textPrimary)
                                 .accessibilityAddTraits(.isHeader)
-                            ForEach(group.buckets) { bucket in
-                                bucketRow(bucket)
+                            if group.buckets.count > 1 && group.buckets.allSatisfy({ !$0.isCurrent(at: now) }) {
+                                Label("Awaiting 5h and weekly quota refresh", systemImage: "clock")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(Theme.textSecondary)
+                            } else {
+                                ForEach(group.buckets) { bucket in
+                                    bucketRow(bucket, now: now)
+                                }
                             }
                         }
                     }
@@ -44,9 +51,10 @@ struct AntigravityUsageCard: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func bucketRow(_ bucket: AntigravityUsage.Bucket) -> some View {
+    private func bucketRow(_ bucket: AntigravityUsage.Bucket, now: Date) -> some View {
         let value = showRemaining ? bucket.remaining : 1 - bucket.remaining
-        let active = bucket.reset.map { $0 > Date() } ?? true
+        let active = bucket.isCurrent(at: now)
+        let limited = active && bucket.remaining == 0
         let percent = value.formatted(.percent.precision(.fractionLength(0...1)))
         return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -63,6 +71,16 @@ struct AntigravityUsageCard: View {
                     Text(showRemaining ? "left" : "used")
                         .font(.system(size: 9.5))
                         .foregroundStyle(Theme.textSecondary)
+                    if limited {
+                        Label {
+                            Text("Limit reached")
+                                .foregroundStyle(Theme.textPrimary)
+                        } icon: {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(Theme.limited)
+                        }
+                        .font(.system(size: 10.5))
+                    }
                 }
                 Spacer(minLength: 6)
                 if !active {
@@ -78,7 +96,7 @@ struct AntigravityUsageCard: View {
                 }
             }
             if active {
-                UsageBar(used: value * 100, color: Theme.accent, roundedFill: true)
+                UsageBar(used: value * 100, color: limited ? Theme.limited : Theme.accent, roundedFill: true)
                     .accessibilityHidden(true)
             }
         }

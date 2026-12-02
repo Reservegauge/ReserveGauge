@@ -24,24 +24,28 @@ enum MenuBarTitleBuilder {
     }
 
     static func title(state: AppState) -> String {
+        presentation(state: state).title
+    }
+
+    static func presentation(state: AppState) -> (title: String, providerKey: String?) {
         let mode = state.settings.menuBarDisplayMode
-        guard mode.showsText else { return "" }
+        guard mode.showsText else { return ("", nil) }
         let entries = entries(state)
 
         switch mode {
         case .iconOnly:
-            return ""
+            return ("", nil)
         case .compact, .minimal:
             return numbers(state, entries, labelled: mode == .compact)
         case .forecast:
-            return outlook(entries)
+            return (outlook(entries), nil)
         case .providerFocus:
-            return focusedEntry(entries, settings: state.settings).map { focused(state, $0) } ?? "AI —"
+            return (focusedEntry(entries, settings: state.settings).map { focused(state, $0) } ?? "AI —", nil)
         case .auto:
             let risky = entries.flatMap(\.forecasts).contains { $0.status.severity >= ForecastStatus.risky.severity }
                 || entries.contains(where: \.isAntigravityLimited)
-            if risky { return outlook(entries) }
-            if entries.count == 1, let only = entries.first { return focused(state, only) }
+            if risky { return (outlook(entries), nil) }
+            if entries.count == 1, let only = entries.first { return (focused(state, only), nil) }
             return numbers(state, entries, labelled: true)
         }
     }
@@ -86,15 +90,22 @@ enum MenuBarTitleBuilder {
         }
     }
 
-    private static func numbers(_ state: AppState, _ entries: [Entry], labelled: Bool) -> String {
-        let parts = entries.compactMap { entry -> String? in
+    private static func numbers(_ state: AppState, _ entries: [Entry], labelled: Bool) -> (String, String?) {
+        let parts = entries.compactMap { entry -> (value: String, key: String)? in
             guard let reading = entry.reading(for: state.settings.menuBarWindow) else { return nil }
             let meter = state.meter(reading.usedPercent)
-            if labelled { return "\(entry.provider.forecastProvider?.shortToken ?? "Ag") \(meter)" }
-            return meter.replacingOccurrences(of: "%", with: "")
+            if labelled {
+                let token = entry.provider.forecastProvider?.shortToken ?? "Ag"
+                return ("\(token) \(meter)", "\(token) = \(entry.provider.name)")
+            }
+            return (meter.replacingOccurrences(of: "%", with: ""), entry.provider.name)
         }
-        guard !parts.isEmpty else { return "AI —" }
-        return labelled ? "AI  " + parts.joined(separator: " · ") : "AI " + parts.joined(separator: "/")
+        guard !parts.isEmpty else { return ("AI —", nil) }
+        if labelled {
+            return ("AI  " + parts.map(\.value).joined(separator: " · "), parts.map(\.key).joined(separator: " · "))
+        }
+        let order = parts.map(\.key).joined(separator: ", ")
+        return ("AI " + parts.map(\.value).joined(separator: "/"), "Quota order is \(order)")
     }
 
     private static func focused(_ state: AppState, _ entry: Entry) -> String {
