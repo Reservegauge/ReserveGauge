@@ -35,6 +35,13 @@ internal static class Taskbar
     /// <summary>The primary taskbar's height in device pixels, or null when there is none.</summary>
     internal static int? Height() => FindWindow("Shell_TrayWnd", null) is var bar && bar != 0 && TryRect(bar, out var rect) ? rect.Height : null;
 
+    /// <summary>Whether Windows is drawing the taskbar light, so readings on it need dark text.</summary>
+    internal static bool IsLight()
+    {
+        using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        return key?.GetValue("SystemUsesLightTheme") is 1;
+    }
+
     /// <summary>The strip and dashboard belong to the taskbar, not the app switcher. Hiding a window from the
     /// taskbar is not enough to keep it out of Alt+Tab; marking it a tool window is. Call before it is shown.</summary>
     internal static void KeepOutOfAltTab(System.Windows.Window window) => window.SourceInitialized += (_, _) =>

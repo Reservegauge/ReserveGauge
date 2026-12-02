@@ -10,6 +10,8 @@ namespace ReserveGauge.Windows;
 public sealed class StripWindow : Window
 {
     private readonly ContentControl cells = new();
+    private IReadOnlyList<Snapshot> shown = [];
+    private bool light = Taskbar.IsLight();
 
     public event EventHandler? Clicked;
 
@@ -22,10 +24,11 @@ public sealed class StripWindow : Window
         // An all-but-invisible fill takes clicks between and around the readings; hovering lights it
         // like any other taskbar button.
         var idle = new Media.SolidColorBrush(Media.Color.FromArgb(0x01, 0, 0, 0));
-        var hover = Theme.Brush("1FFFFFFF");
+        var darkHover = Theme.Brush("1FFFFFFF");
+        var lightHover = Theme.Brush("99FFFFFF");
         cells.VerticalAlignment = VerticalAlignment.Center;
         var surface = new Border { Background = idle, CornerRadius = new CornerRadius(6), Padding = new Thickness(6, 0, 6, 0), Cursor = System.Windows.Input.Cursors.Hand, Child = cells };
-        surface.MouseEnter += (_, _) => surface.Background = hover;
+        surface.MouseEnter += (_, _) => surface.Background = light ? lightHover : darkHover;
         surface.MouseLeave += (_, _) => surface.Background = idle;
         Content = surface;
         MouseLeftButtonUp += (_, _) => Clicked?.Invoke(this, EventArgs.Empty);
@@ -34,19 +37,24 @@ public sealed class StripWindow : Window
         // The taskbar reclaims z-order when it is clicked, so re-assert topmost. The same tick follows
         // the tray as it grows and shrinks, and hides the strip behind full-screen apps.
         var follow = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-        follow.Tick += (_, _) => Place();
+        follow.Tick += (_, _) =>
+        {
+            // Redraw when the taskbar changes between light and dark.
+            if (Taskbar.IsLight() != light) { light = !light; Update(shown); } else { Place(); }
+        };
         follow.Start();
     }
 
     internal void Update(IReadOnlyList<Snapshot> snapshots)
     {
-        cells.Content = Cells(snapshots);
+        shown = snapshots;
+        cells.Content = Cells(snapshots, light);
         UpdateLayout();
         Place();
     }
 
     /// <summary>The strip's cells for the current settings; the settings page previews the same ones.</summary>
-    internal static StackPanel Cells(IReadOnlyList<Snapshot> snapshots)
+    internal static StackPanel Cells(IReadOnlyList<Snapshot> snapshots, bool light = false)
     {
         var settings = AppSettings.Current;
         var row = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
@@ -57,22 +65,22 @@ public sealed class StripWindow : Window
             var latest = windows.Count == 0 ? null : (settings.StripShowsLongWindow ? windows[^1] : windows[0]).Latest;
             var value = latest is null ? "—" : $"{settings.Meter(latest.UsedPercent):0}% {settings.Noun}";
             var caption = latest is null ? "Usage" : $"{latest.WindowLabel switch { "7d" => "Weekly", "5h" => "Session", var other => other }} · {DashboardWindow.Span(latest.ResetAt - DateTimeOffset.UtcNow)}";
-            Add(row, provider.Name, provider.Glyph, Theme.Brush(provider.Colour), value, caption);
+            Add(row, provider.Name, provider.Glyph, Theme.Brush(light ? provider.LightColour : provider.Colour), value, caption, light);
         }
         // With nothing selected the strip must stay visible, or there is nothing left to click.
-        if (row.Children.Count == 0) { Add(row, "Open ReserveGauge", "◔", Theme.Accent, "ReserveGauge", "Open"); }
+        if (row.Children.Count == 0) { Add(row, "Open ReserveGauge", "◔", light ? Theme.Brush("2F5FD0") : Theme.Accent, "ReserveGauge", "Open", light); }
         return row;
     }
 
-    private static void Add(StackPanel row, string name, string glyph, Media.Brush accent, string value, string caption)
+    private static void Add(StackPanel row, string name, string glyph, Media.Brush accent, string value, string caption, bool light)
     {
         var top = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, HorizontalAlignment = System.Windows.HorizontalAlignment.Center };
         top.Children.Add(new TextBlock { Text = glyph, Foreground = accent, FontSize = 13, Margin = new Thickness(0, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center });
-        top.Children.Add(new TextBlock { Text = value, Foreground = Media.Brushes.White, FontSize = 13, FontWeight = FontWeights.SemiBold });
+        top.Children.Add(new TextBlock { Text = value, Foreground = light ? Theme.Brush("1A1A1A") : Media.Brushes.White, FontSize = 13, FontWeight = FontWeights.SemiBold });
         var cell = new StackPanel { Margin = new Thickness(10, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center, ToolTip = name };
         cell.Children.Add(top);
-        cell.Children.Add(new TextBlock { Text = caption, Foreground = Theme.Brush("C7D0DB"), FontSize = 10, HorizontalAlignment = System.Windows.HorizontalAlignment.Center });
-        if (row.Children.Count > 0) { row.Children.Add(new Border { Width = 1, Margin = new Thickness(0, 8, 0, 8), Background = Theme.Brush("40FFFFFF") }); }
+        cell.Children.Add(new TextBlock { Text = caption, Foreground = Theme.Brush(light ? "1F2733" : "C7D0DB"), FontSize = 10, HorizontalAlignment = System.Windows.HorizontalAlignment.Center });
+        if (row.Children.Count > 0) { row.Children.Add(new Border { Width = 1, Margin = new Thickness(0, 8, 0, 8), Background = Theme.Brush(light ? "30000000" : "40FFFFFF") }); }
         row.Children.Add(cell);
     }
 

@@ -5,14 +5,14 @@ using Microsoft.Win32;
 namespace ReserveGauge.Windows;
 
 /// <summary>One quota provider: how it is named, drawn and connected.</summary>
-internal sealed record ProviderInfo(string Key, string Name, string ShortName, string Glyph, string Colour, string Source, string HowToConnect)
+internal sealed record ProviderInfo(string Key, string Name, string ShortName, string Glyph, string Colour, string LightColour, string Source, string HowToConnect)
 {
     internal static readonly ProviderInfo[] All =
     [
-        new("codex", "Codex", "Codex", "◎", "22D3EE", "app-server", "Install the Codex app or CLI and sign in."),
-        new("claude", "Claude Code", "Claude", "✺", "F08A5D", "account", "Open Claude Code and sign in."),
-        new("grok", "Grok", "Grok", "⌀", "C7D0DB", "billing", "Run: grok login --oauth"),
-        new("gemini", "Google Antigravity", "Gemini", "✦", "A78BFA", "CLI", "Install the Antigravity CLI, run agy and sign in."),
+        new("codex", "Codex", "Codex", "◎", "22D3EE", "0A5668", "app-server", "Install the Codex app or CLI and sign in."),
+        new("claude", "Claude Code", "Claude", "✺", "F08A5D", "8C3310", "account", "Open Claude Code and sign in."),
+        new("grok", "Grok", "Grok", "⌀", "C7D0DB", "374151", "billing", "Run: grok login --oauth"),
+        new("gemini", "Google Antigravity", "Gemini", "✦", "A78BFA", "4C1D95", "CLI", "Install the Antigravity CLI, run agy and sign in."),
     ];
 }
 
