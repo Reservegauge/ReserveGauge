@@ -144,11 +144,10 @@ public sealed class DashboardWindow : Window
 
     private UIElement BuildHeader()
     {
-        // One cell: the buttons sit right, and the name centres on the whole header, not the space left over.
         var row = new Grid();
         var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HAlign.Right };
         row.Children.Add(actions);
-        var title = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = showingSettings ? HAlign.Left : HAlign.Center };
+        var title = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HAlign.Left };
         row.Children.Add(title);
         if (showingSettings)
         {
