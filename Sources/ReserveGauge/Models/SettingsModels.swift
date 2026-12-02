@@ -15,7 +15,7 @@ enum MenuBarDisplayMode: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .iconOnly: return "Icon only"
         case .auto: return "Auto"
-        case .compact: return "Both providers"
+        case .compact: return "Selected providers"
         case .forecast: return "Status word"
         case .providerFocus: return "Focused provider"
         case .minimal: return "Minimal numbers"
@@ -37,6 +37,32 @@ enum MenuBarDisplayMode: String, Codable, CaseIterable, Identifiable {
     var showsText: Bool { self != .iconOnly }
 }
 
+/// A provider with quota that can be displayed on either surface.
+enum DisplayProvider: String, Codable, CaseIterable, Identifiable {
+    case codex, claude, grok, copilot, antigravity
+
+    var id: Self { self }
+    var forecastProvider: Provider? { Provider(rawValue: rawValue) }
+    var name: String { self == .antigravity ? "Google Antigravity" : forecastProvider?.displayName ?? rawValue }
+}
+
+enum DashboardSection: String, Codable, CaseIterable, Identifiable {
+    case otherAccounts, forecast, scenarios, recommendations, extraUsage, trends, dailyUsage
+
+    var id: Self { self }
+    var label: String {
+        switch self {
+        case .otherAccounts: return "Other accounts"
+        case .forecast: return "Forecast"
+        case .scenarios: return "What-ifs"
+        case .recommendations: return "Recommendations"
+        case .extraUsage: return "Extra usage"
+        case .trends: return "Trends"
+        case .dailyUsage: return "Daily usage"
+        }
+    }
+}
+
 /// Notification thresholds. Each can be toggled independently.
 struct NotificationThresholds: Codable, Hashable {
     var fiveHourUsageAbove: Double = 70
@@ -50,6 +76,30 @@ struct NotificationThresholds: Codable, Hashable {
 struct AppSettings: Codable, Hashable {
     var enabledProviders: Set<Provider> = [.codex, .claude]
     var showAntigravityUsage = false
+    var hiddenDashboardProviders: Set<DisplayProvider> = []
+    var hiddenDashboardSections: Set<DashboardSection> = []
+    var hiddenMenuBarProviders: Set<DisplayProvider> = [.antigravity]
+    var menuBarFocusedProvider: DisplayProvider? = .claude
+
+    var trackedDisplayProviders: [DisplayProvider] {
+        let providers = Provider.allCases.filter { enabledProviders.contains($0) }
+            .compactMap { DisplayProvider(rawValue: $0.rawValue) }
+        return showAntigravityUsage && !demoMode ? providers + [.antigravity] : providers
+    }
+
+    var dashboardProviders: [DisplayProvider] {
+        trackedDisplayProviders.filter { !hiddenDashboardProviders.contains($0) }
+    }
+
+    var menuBarProviders: [DisplayProvider] {
+        trackedDisplayProviders.filter { !hiddenMenuBarProviders.contains($0) }
+    }
+
+    var selectedMenuBarProvider: DisplayProvider? {
+        let choices = menuBarProviders
+        if let provider = menuBarFocusedProvider, choices.contains(provider) { return provider }
+        return choices.first
+    }
     var forecastBasis: ForecastBasis = .smart   // project from real usage history by default
     var menuBarDisplayMode: MenuBarDisplayMode = .iconOnly
 
@@ -145,6 +195,9 @@ struct AppSettings: Codable, Hashable {
         }
         enabledProviders = g(.enabledProviders, def.enabledProviders)
         showAntigravityUsage = g(.showAntigravityUsage, def.showAntigravityUsage)
+        hiddenDashboardProviders = g(.hiddenDashboardProviders, def.hiddenDashboardProviders)
+        hiddenDashboardSections = g(.hiddenDashboardSections, def.hiddenDashboardSections)
+        hiddenMenuBarProviders = g(.hiddenMenuBarProviders, def.hiddenMenuBarProviders)
         forecastBasis = g(.forecastBasis, def.forecastBasis)
         menuBarDisplayMode = g(.menuBarDisplayMode, def.menuBarDisplayMode)
         notificationsEnabled = g(.notificationsEnabled, def.notificationsEnabled)
@@ -166,6 +219,7 @@ struct AppSettings: Codable, Hashable {
         currencyGBP = g(.currencyGBP, def.currencyGBP)
         hideProPreview = g(.hideProPreview, def.hideProPreview)
         focusedProvider = g(.focusedProvider, def.focusedProvider)
+        menuBarFocusedProvider = g(.menuBarFocusedProvider, DisplayProvider(rawValue: focusedProvider.rawValue))
         focusedWindow = g(.focusedWindow, def.focusedWindow)
         focusAuto = g(.focusAuto, def.focusAuto)
         menuBarWindow = g(.menuBarWindow, def.menuBarWindow)

@@ -18,10 +18,14 @@ struct AntigravityUsageCard: View {
                     status(message)
                 case .current(let groups):
                     ForEach(groups) { group in
-                        VStack(alignment: .leading, spacing: 6) {
+                        if group.id != groups.first?.id {
+                            Divider().overlay(Theme.divider)
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
                             Text(group.name)
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(Theme.textPrimary)
+                                .accessibilityAddTraits(.isHeader)
                             ForEach(group.buckets) { bucket in
                                 bucketRow(bucket)
                             }
@@ -44,21 +48,37 @@ struct AntigravityUsageCard: View {
         let value = showRemaining ? bucket.remaining : 1 - bucket.remaining
         let active = bucket.reset.map { $0 > Date() } ?? true
         let percent = value.formatted(.percent.precision(.fractionLength(0...1)))
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack {
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(bucket.window.label)
-                Spacer()
-                if let reset = bucket.reset {
-                    Text(active ? "Resets \(TimeFormatting.clockWithDay(reset))" : "Awaiting quota refresh")
-                }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize()
+                    .frame(width: 48, alignment: .leading)
                 if active {
-                    Text(showRemaining ? "\(percent) left" : "\(percent) used").monospacedDigit()
+                    Text(percent)
+                        .font(.monoNumber(13, weight: .semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .fixedSize()
+                    Text(showRemaining ? "left" : "used")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                Spacer(minLength: 6)
+                if !active {
+                    Text("Awaiting quota refresh")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Theme.textSecondary)
+                } else if let reset = bucket.reset {
+                    let time = TimeFormatting.clockWithDay(reset)
+                    Label(time, systemImage: "clock")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Theme.textSecondary)
+                        .accessibilityLabel("Resets \(time)")
                 }
             }
-            .font(.system(size: 10))
-            .foregroundStyle(Theme.textSecondary)
             if active {
-                UsageBar(used: value * 100, color: Theme.accent, height: 5)
+                UsageBar(used: value * 100, color: Theme.accent, roundedFill: true)
                     .accessibilityHidden(true)
             }
         }

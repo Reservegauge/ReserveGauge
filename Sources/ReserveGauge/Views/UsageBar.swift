@@ -14,7 +14,9 @@ struct UsageBar: View {
     var idealMarker: Double?    // optional pace marker (0...100)
     var color: Color
     var height: CGFloat = 9
+    var roundedFill = false
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var shown: Double = 0   // animates from 0 → used (and on change)
 
     var body: some View {
@@ -24,15 +26,23 @@ struct UsageBar: View {
             // The stable level (drawn solid) and the change region (drawn glass).
             let stable = projected.map { min(shown, $0) } ?? shown
             let changeHi = projected.map { max(shown, $0) }
+            let useRoundedFill = roundedFill && projected == nil
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.white.opacity(0.08))
 
-                // Stable, vivid fill — what's safely in hand at reset.
-                Rectangle()
-                    .fill(LinearGradient(colors: [color.opacity(0.85), color],
-                                         startPoint: .leading, endPoint: .trailing))
-                    .frame(width: cx(stable))
-                    .shadow(color: color.opacity(0.5), radius: 3, y: 0)
+                if useRoundedFill {
+                    Capsule()
+                        .fill(LinearGradient(colors: [color.opacity(0.94), color.opacity(0.68)],
+                                             startPoint: .top, endPoint: .bottom))
+                        .frame(width: cx(stable))
+                } else {
+                    // The forecast segments meet at square edges.
+                    Rectangle()
+                        .fill(LinearGradient(colors: [color.opacity(0.85), color],
+                                             startPoint: .leading, endPoint: .trailing))
+                        .frame(width: cx(stable))
+                        .shadow(color: color.opacity(0.5), radius: 3, y: 0)
+                }
 
                 // "Forecast to use" — frosted liquid glass, tinted to the same hue
                 // so it reads as the same resource, just provisional. Square edges
@@ -56,6 +66,10 @@ struct UsageBar: View {
                         .offset(x: cx(projected) - 0.75)
                 }
 
+                if useRoundedFill {
+                    Capsule().strokeBorder(.white.opacity(0.10), lineWidth: 1)
+                }
+
                 // Ideal pace marker.
                 if let idealMarker {
                     Rectangle()
@@ -68,10 +82,10 @@ struct UsageBar: View {
         .frame(height: height)
         .clipShape(Capsule())
         .onAppear {
-            withAnimation(.spring(response: 0.7, dampingFraction: 0.82)) { shown = used }
+            withAnimation(reduceMotion ? nil : .spring(response: 0.7, dampingFraction: 0.82)) { shown = used }
         }
         .onChange(of: used) { new in
-            withAnimation(.spring(response: 0.55, dampingFraction: 0.82)) { shown = new }
+            withAnimation(reduceMotion ? nil : .spring(response: 0.55, dampingFraction: 0.82)) { shown = new }
         }
     }
 }

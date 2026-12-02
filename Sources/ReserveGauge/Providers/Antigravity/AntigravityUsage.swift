@@ -75,6 +75,15 @@ enum AntigravityUsage: Equatable, Sendable {
         return groups.isEmpty ? .unavailable("Antigravity reported no quota for this account.") : .current(groups)
     }
 
+    /// The least remaining active allowance across groups for the requested
+    /// window. A group with a stale reset cannot supply a menu-bar number.
+    func lowestRemaining(in window: Bucket.Window, now: Date = Date()) -> Double? {
+        guard case .current(let groups) = self else { return nil }
+        return groups.flatMap(\.buckets).filter {
+            $0.window == window && ($0.reset.map { $0 > now } ?? true)
+        }.map(\.remaining).min()
+    }
+
     static func read() -> Self {
         let local = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".local/bin/agy").path

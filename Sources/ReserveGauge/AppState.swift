@@ -30,6 +30,7 @@ final class AppState: ObservableObject {
     }
 
     @Published private(set) var antigravityUsage: AntigravityUsage = .loading
+    private let antigravityReader: (@Sendable () -> AntigravityUsage)?
     private var antigravityTask: Task<Void, Never>?
     private var antigravityCheckedAt: Date?
 
@@ -127,10 +128,12 @@ final class AppState: ObservableObject {
          downloadAttribution: GuideDownloadAttribution? = GuideDownloadAttribution(metadata: Bundle.main.infoDictionary ?? [:]),
          quotaStateStore: CopilotQuotaStateStore = CopilotQuotaStateStore(),
          resetCreditsClient: CodexResetCreditsClient? = nil,
-         accountIdentityProvider: ((Provider) -> (key: String, label: String)?)? = nil) {
+         accountIdentityProvider: ((Provider) -> (key: String, label: String)?)? = nil,
+         antigravityReader: (@Sendable () -> AntigravityUsage)? = nil) {
         self.metricsDefaults = metricsDefaults
         self.usageHistory = usageHistory
         self.accountIdentityProvider = accountIdentityProvider
+        self.antigravityReader = antigravityReader ?? (startServices ? { @Sendable in AntigravityUsage.read() } : nil)
         self.resetCreditsClient = resetCreditsClient ?? (startServices ? .live : nil)
         self.quotaStateStore = quotaStateStore
         self.servicesEnabled = startServices
@@ -469,13 +472,13 @@ final class AppState: ObservableObject {
     }
 
     func refreshAntigravityUsage(force: Bool = false) {
-        guard servicesEnabled, settings.showAntigravityUsage, !settings.demoMode,
+        guard let antigravityReader, settings.showAntigravityUsage, !settings.demoMode,
               antigravityTask == nil else { return }
         let now = Date()
         if !force, let checked = antigravityCheckedAt, now.timeIntervalSince(checked) < 300 { return }
         antigravityCheckedAt = now
         antigravityTask = Task { [weak self] in
-            let usage = await Task.detached(priority: .utility) { AntigravityUsage.read() }.value
+            let usage = await Task.detached(priority: .utility, operation: antigravityReader).value
             guard let self else { return }
             self.antigravityTask = nil
             if Task.isCancelled {

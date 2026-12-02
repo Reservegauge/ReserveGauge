@@ -17,8 +17,9 @@ struct SettingsView: View {
             GlassScroll {
                 VStack(alignment: .leading, spacing: 14) {
                     providersSection
-                    forecastSection
+                    displaySection
                     menuBarSection
+                    forecastSection
                     notificationsSection
                     if SourceDistribution.allowsBundledIntegrations {
                         activitySection
@@ -79,6 +80,73 @@ struct SettingsView: View {
         }
     }
 
+    private var displaySection: some View {
+        section("Display") {
+            let settings = state.settings
+            if settings.trackedDisplayProviders.isEmpty {
+                Text("Enable a provider above to choose where its quota appears.")
+                    .foregroundStyle(Theme.textSecondary)
+            } else {
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                    GridRow {
+                        Text("Provider cards")
+                        Text("Dashboard").gridColumnAlignment(.center)
+                        Text("Menu bar").gridColumnAlignment(.center)
+                    }
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Theme.textSecondary)
+                    ForEach(settings.trackedDisplayProviders) { provider in
+                        GridRow {
+                            Text(provider.name).frame(maxWidth: .infinity, alignment: .leading)
+                            visibilityToggle("Show \(provider.name) card on the dashboard",
+                                item: provider, hidden: $state.settings.hiddenDashboardProviders)
+                            visibilityToggle("Show \(provider.name) in the menu bar",
+                                item: provider, hidden: $state.settings.hiddenMenuBarProviders)
+                        }
+                    }
+                }
+                .padding(.vertical, 3)
+                if settings.menuBarProviders.contains(.antigravity) {
+                    Text("Antigravity shows the lowest remaining quota across model groups.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            DisclosureGroup("Dashboard sections") {
+                ForEach(DashboardSection.allCases) { item in
+                    visibilityToggle(item.label, item: item, hidden: $state.settings.hiddenDashboardSections, hideLabel: false)
+                }
+            }
+
+            DisclosureGroup("Dashboard preview") {
+                ScrollView {
+                    DashboardContent()
+                        .padding(7)
+                        .disabled(true)
+                        .allowsHitTesting(false)
+                }
+                .frame(height: 230)
+                .background(Theme.divider.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func visibilityToggle<Item: Hashable>(_ label: String, item: Item, hidden: Binding<Set<Item>>,
+                                                  hideLabel: Bool = true) -> some View {
+        let toggle = Toggle(label, isOn: Binding(
+            get: { !hidden.wrappedValue.contains(item) },
+            set: { visible in
+                if visible { hidden.wrappedValue.remove(item) }
+                else { hidden.wrappedValue.insert(item) }
+            }
+        )).toggleStyle(.checkbox)
+        if hideLabel { toggle.labelsHidden() }
+        else { toggle }
+    }
+
     private var forecastSection: some View {
         section("Forecast") {
             Picker("Default basis", selection: Binding(
@@ -104,12 +172,12 @@ struct SettingsView: View {
 
             // Live preview of exactly what the menu bar will show.
             HStack(spacing: 6) {
-                Text("Preview")
+                Text("Quota preview")
                     .font(.system(size: 11)).foregroundStyle(Theme.textTertiary)
                 Spacer()
                 HStack(spacing: 4) {
-                    Image(systemName: MenuBarTitleBuilder.symbol(for: state.globalStatus))
-                        .foregroundStyle(Theme.color(for: state.globalStatus))
+                    Image(systemName: MenuBarTitleBuilder.symbol(for: MenuBarTitleBuilder.status(state: state)))
+                        .foregroundStyle(Theme.color(for: MenuBarTitleBuilder.status(state: state)))
                     let title = MenuBarTitleBuilder.title(state: state)
                     if !title.isEmpty {
                         Text(title).font(.system(size: 12, weight: .medium).monospacedDigit())
@@ -130,13 +198,21 @@ struct SettingsView: View {
             }
 
             // Which provider the focused modes use.
-            if state.settings.menuBarDisplayMode == .providerFocus {
-                Picker("Show provider", selection: $state.settings.focusedProvider) {
-                    ForEach(state.sortedEnabledProviders, id: \.self) { Text($0.displayName).tag($0) }
+            if state.settings.menuBarDisplayMode == .providerFocus,
+               !state.settings.menuBarProviders.isEmpty {
+                Picker("Show provider", selection: Binding(
+                    get: { state.settings.selectedMenuBarProvider },
+                    set: { state.settings.menuBarFocusedProvider = $0 }
+                )) {
+                    ForEach(state.settings.menuBarProviders) { Text($0.name).tag(Optional($0)) }
                 }
                 .pickerStyle(.menu)
             }
 
+            if state.settings.menuBarDisplayMode.showsText && state.settings.menuBarProviders.isEmpty {
+                Text("Select providers for the menu bar under Display.")
+                    .foregroundStyle(Theme.textSecondary)
+            }
             Text("Icon only stays visible on a crowded or notched menu bar.")
                 .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
             Toggle("Show remaining (reserve)", isOn: $state.settings.showRemaining)

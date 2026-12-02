@@ -6,8 +6,6 @@ struct PopoverView: View {
     @ObservedObject private var updateDriver = PopoverUpdateDriver.shared
     @State private var showSettings = CommandLine.arguments.contains("--start-settings")
 
-    private var hasData: Bool { !state.workingSnapshots.isEmpty || !state.quotaUnavailableReasons.isEmpty }
-
     var body: some View {
         Group {
             if !state.settings.hasOnboarded {
@@ -43,41 +41,13 @@ struct PopoverView: View {
             Divider().overlay(Theme.divider)
 
             GlassScroll {
-                VStack(alignment: .leading, spacing: 12) {
-                    AgentsCard(monitor: state.activityMonitor)   // live agents — above usage
-                    if hasData { providerCards }
-                    if state.settings.showAntigravityUsage && !state.settings.demoMode {
-                        AntigravityUsageCard(usage: state.antigravityUsage, showRemaining: state.settings.showRemaining)
-                    }
-                    if hasData {
-                        OtherAccountsCard()          // remembered signed-out accounts — free
-                        ForecastCard()
-                        ScenarioCard()
-                        RecommendationView()
-                        ExtraUsageView()          // real spend — free
-                        TrendsView()
-                        DailyUsageView()          // raw history — free
-                    } else if !state.settings.showAntigravityUsage || state.settings.demoMode {
-                        EmptyStateView(onEnableDemo: { state.setDemoMode(true) })
-                    }
-                }
-                .padding(14)
+                DashboardContent().padding(14)
             }
             .frame(maxHeight: .infinity)
 
             footer
         }
         .frame(width: Theme.popoverWidth, height: Theme.popoverHeight)
-    }
-
-    private var providerCards: some View {
-        VStack(spacing: 10) {
-            ForEach(state.sortedEnabledProviders, id: \.self) { provider in
-                if state.primaryForecast(provider) != nil || state.longForecast(provider) != nil || state.quotaUnavailableReasons[provider] != nil {
-                    ProviderSummaryCard(provider: provider)
-                }
-            }
-        }
     }
 
     private var footer: some View {

@@ -150,7 +150,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
     /// never changes the item's width and so never triggers a title relayout.
     private func updateIcon() {
         guard let button = statusItem.button else { return }
-        let status = state.globalStatus
+        let status = MenuBarTitleBuilder.status(state: state)
 
         // With the activity feature on, the icon keeps a constant width whatever
         // the state, so the menu bar never shifts as agents start/stop: idle
@@ -201,7 +201,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
             button.title = newTitle
             orb?.reposition(in: button)
         }
-        let tip = "ReserveGauge — \(state.globalStatus.pillLabel)  (⌥⌘G)"
+        let tip = "ReserveGauge — \(MenuBarTitleBuilder.status(state: state).pillLabel)  (⌥⌘G)"
         if button.toolTip != tip { button.toolTip = tip }
     }
 
