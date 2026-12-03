@@ -1,0 +1,18 @@
+{
+  "name": "reservegauge",
+  "version": "0.1.8",
+  "description": "Installs the ReserveGauge Windows preview: AI coding quota and reset times in the taskbar.",
+  "bin": { "reservegauge": "bin/reservegauge.js" },
+  "files": ["bin"],
+  "engines": { "node": ">=18" },
+  "license": "Apache-2.0",
+  "homepage": "https://reservegauge.com",
+  "repository": { "type": "git", "url": "git+https://github.com/Reservegauge/ReserveGauge.git", "directory": "windows/npm" },
+  "keywords": ["reservegauge", "claude-code", "codex", "grok", "antigravity", "quota", "usage", "windows"],
+  "scripts": { "test": "node --test test.mjs" },
+  "reservegauge": {
+    "url": "https://github.com/Reservegauge/ReserveGauge/releases/download/windows-v0.1.8-preview.1/ReserveGauge-Windows-preview.zip",
+    "sha256": "6a76da3945ea183c9fe151dfe3e928f5beef02bad17fbf484aa42d2fffc182de",
+    "countUrl": "https://reservegauge.com/download/windows?utm_source=npm"
+  }
+}

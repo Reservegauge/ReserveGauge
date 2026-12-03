@@ -48,6 +48,9 @@ Renewal requires a successful zero-turn report and a current sign-in. Grok's
 sign-in lapses too; ReserveGauge then asks the Grok CLI to list its models, which
 renews it without a model request. Grok plans with weekly credits show a weekly
 window.
+**Settings → Check for updates** asks GitHub for the list of releases, only when you
+press it, and opens the download page if there is a newer preview. It installs nothing.
+
 ReserveGauge does not store or log credentials,
 and has no analytics. Readings and settings stay in `%LOCALAPPDATA%\ReserveGauge`.
 

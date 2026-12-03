@@ -6,4 +6,6 @@ build/
 # Windows build output
 windows/**/bin/
 windows/**/obj/
+# The npm installer keeps its script in bin/.
+!windows/npm/bin/
 windows/dist/

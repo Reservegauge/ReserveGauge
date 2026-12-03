@@ -33,6 +33,13 @@ var restoredSession = session with { Timestamp = now.AddSeconds(1), ReportedWind
 Check("a new complete report can restore five-hour quota",
     QuotaWindow.For("codex", [session, weekly, restoredSession], now.AddSeconds(1)).Count == 2);
 
+// The release list mixes Mac releases with Windows previews, and versions must compare as numbers.
+using var releaseList = JsonDocument.Parse("""[{"tag_name":"v1.0.133","draft":false},{"tag_name":"windows-v0.1.9-preview.1","draft":false},{"tag_name":"windows-v0.1.10-preview.1","draft":false},{"tag_name":"windows-v0.2.0-preview.1","draft":true}]""");
+Check("the update check offers the newest published Windows preview",
+    Updates.Compare(releaseList.RootElement, new Version(0, 1, 7)) is { Message: "Version 0.1.10 is available.", Page: "https://github.com/Reservegauge/ReserveGauge/releases/tag/windows-v0.1.10-preview.1" });
+Check("the newest preview is not offered an update",
+    Updates.Compare(releaseList.RootElement, new Version(0, 1, 10)) is { Message: "You have the latest version.", Page: null });
+
 // Grok accounts on unified billing report a weekly credit percentage; their monthly view reads zero allowance.
 using var grokWeekly = JsonDocument.Parse("""{"config":{"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","start":"2026-11-27T20:10:29Z","end":"2026-12-04T20:10:29Z"},"creditUsagePercent":2}}""");
 using var grokMonthly = JsonDocument.Parse("""{"config":{"monthlyLimit":{"val":200},"used":{"val":50},"billingPeriodStart":"2026-12-01T00:00:00Z","billingPeriodEnd":"2027-01-01T00:00:00Z"}}""");

@@ -72,7 +72,46 @@ internal static class SettingsView
             catch (Exception exception) when (exception is UnauthorizedAccessException or System.Security.SecurityException or System.IO.IOException) { }
             changed(false); // Re-reads the registry, so the box shows what really happened.
         }));
+        general.Children.Add(Rule());
+        general.Children.Add(UpdateRow());
         into.Children.Add(Theme.CardOf(general));
+    }
+
+    // Kept across rebuilds, which happen on every refresh while Settings is open.
+    private static Updates.Result? updateResult;
+    private static bool checkingForUpdate;
+    private static Action? showUpdate;
+
+    private static DockPanel UpdateRow()
+    {
+        var row = new DockPanel { LastChildFill = true };
+        var words = Theme.Label("", 11.5, Theme.Secondary);
+        var check = Theme.TextButton("Check for updates", async () =>
+        {
+            if (checkingForUpdate) { return; }
+            checkingForUpdate = true;
+            showUpdate?.Invoke();
+            updateResult = await Updates.CheckAsync();
+            checkingForUpdate = false;
+            showUpdate?.Invoke();
+        });
+        var open = Theme.TextButton("Download", () =>
+        {
+            if (updateResult?.Page is { } page) { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(page) { UseShellExecute = true })?.Dispose(); }
+        });
+        DockPanel.SetDock(check, Dock.Right);
+        DockPanel.SetDock(open, Dock.Right);
+        row.Children.Add(check);
+        row.Children.Add(open);
+        row.Children.Add(words);
+        showUpdate = () =>
+        {
+            words.Text = checkingForUpdate ? "Checking..." : updateResult?.Message ?? $"Version {Updates.Current}";
+            check.IsEnabled = !checkingForUpdate;
+            open.Visibility = !checkingForUpdate && updateResult?.Page is not null ? Visibility.Visible : Visibility.Collapsed;
+        };
+        showUpdate();
+        return row;
     }
 
     private static void Choices<T>(StackPanel into, string title, string group, T selected, Action<T> chosen, params T[] hidden) where T : struct, Enum
