@@ -16,9 +16,9 @@
 </p>
 
 <p align="center">
-  <img src="https://reservegauge.com/assets/shots/popover-demo.webp" width="330" alt="ReserveGauge on macOS showing Codex and Claude Code quota left, reset times and forecasts">
+  <img src="https://reservegauge.com/assets/shots/popover-demo.webp" width="245" alt="ReserveGauge on macOS showing Codex and Claude Code quota left, reset times and forecasts">
   &nbsp;
-  <img src="assets/readme/windows.webp" width="400" alt="ReserveGauge on Windows showing its dashboard above the taskbar readings">
+  <img src="assets/readme/windows.webp" width="399" alt="ReserveGauge on Windows showing its dashboard above the taskbar readings">
 </p>
 
 <p align="center"><sub>Mac and Windows, with example data.</sub></p>
