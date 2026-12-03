@@ -71,38 +71,63 @@ internal static class ProviderFetcher
 
     internal static async Task<(List<Snapshot> Snapshots, string Status)> FetchGrokAsync()
     {
-        var path = Path.Combine(Home, ".grok", "auth.json");
-        if (!File.Exists(path)) { return ([], "Grok is not signed in. Run: grok login --oauth"); }
-        string? token = null;
+        var (token, problem) = await GrokSignIn.TokenAsync(Path.Combine(Home, ".grok", "auth.json"), GrokSignIn.RenewWithGrokAsync, DateTimeOffset.UtcNow);
+        if (token is null) { return ([], problem); }
         try
         {
-            using var document = JsonDocument.Parse(File.ReadAllText(path));
-            foreach (var entry in document.RootElement.EnumerateObject())
+            // Unified billing reports weekly credits in this view; older plans only fill the monthly one.
+            var (credits, failure) = await GrokBillingAsync(token, "?format=credits");
+            if (credits is null) { return ([], failure); }
+            using (credits)
             {
-                if (entry.Value.ValueKind == JsonValueKind.Object && entry.Value.TryGetProperty("key", out var key) && key.GetString() is { Length: > 0 } value) { token = value; break; }
+                if (ParseGrokCredits(credits.RootElement, DateTimeOffset.UtcNow) is { } current) { return ([current], "ok"); }
             }
+            var (monthly, monthlyFailure) = await GrokBillingAsync(token, "");
+            if (monthly is null) { return ([], monthlyFailure); }
+            using (monthly) { return ParseGrokMonthly(monthly.RootElement, DateTimeOffset.UtcNow); }
         }
-        catch (Exception exception) when (exception is JsonException or IOException) { }
-        if (token is null) { return ([], "Grok credential was unreadable."); }
+        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or JsonException) { return ([], "Grok billing could not be read."); }
+    }
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, "https://cli-chat-proxy.grok.com/v1/billing");
+    private static async Task<(JsonDocument? Reply, string Failure)> GrokBillingAsync(string token, string query)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, "https://cli-chat-proxy.grok.com/v1/billing" + query);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        using var response = await Http.SendAsync(request);
+        if ((int)response.StatusCode is 401 or 403) { return (null, "Grok sign-in was refused. Run: grok login --oauth"); }
+        if (!response.IsSuccessStatusCode) { return (null, $"Grok billing returned HTTP {(int)response.StatusCode}."); }
+        return (JsonDocument.Parse(await response.Content.ReadAsStringAsync()), "");
+    }
+
+    /// <summary>The current credit period's usage, or null when this reply does not carry one.</summary>
+    internal static Snapshot? ParseGrokCredits(JsonElement root, DateTimeOffset now)
+    {
+        if (root.ValueKind != JsonValueKind.Object
+            || !root.TryGetProperty("config", out var config) || config.ValueKind != JsonValueKind.Object
+            || !config.TryGetProperty("creditUsagePercent", out var u) || u.ValueKind != JsonValueKind.Number
+            || !u.TryGetDouble(out var used) || !double.IsFinite(used) || used < 0
+            || !config.TryGetProperty("currentPeriod", out var period) || period.ValueKind != JsonValueKind.Object
+            || !period.TryGetProperty("start", out var s) || s.ValueKind != JsonValueKind.String || !DateTimeOffset.TryParse(s.GetString(), out var start)
+            || !period.TryGetProperty("end", out var e) || e.ValueKind != JsonValueKind.String || !DateTimeOffset.TryParse(e.GetString(), out var end)
+            || end <= start) { return null; }
+        used = Math.Min(used, 100);
+        return new Snapshot("grok", now, end, used, 100 - used, Math.Round((end - start).TotalMinutes));
+    }
+
+    internal static (List<Snapshot> Snapshots, string Status) ParseGrokMonthly(JsonElement root, DateTimeOffset now)
+    {
         try
         {
-            using var response = await Http.SendAsync(request);
-            if ((int)response.StatusCode is 401 or 403) { return ([], "Grok sign-in has expired. Run grok once, or: grok login --oauth"); }
-            if (!response.IsSuccessStatusCode) { return ([], $"Grok billing returned HTTP {(int)response.StatusCode}."); }
-            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-            var config = document.RootElement.GetProperty("config");
+            var config = root.GetProperty("config");
             var limit = config.GetProperty("monthlyLimit").GetProperty("val").GetDouble();
             var used = config.GetProperty("used").GetProperty("val").GetDouble();
             if (limit <= 0) { return ([], "This Grok account reports no monthly allowance."); }
             var percent = Math.Clamp(used / limit * 100, 0, 100);
             var end = DateTimeOffset.Parse(config.GetProperty("billingPeriodEnd").GetString()!);
             var start = DateTimeOffset.Parse(config.GetProperty("billingPeriodStart").GetString()!);
-            return ([new Snapshot("grok", DateTimeOffset.UtcNow, end, percent, 100 - percent, (end - start).TotalMinutes)], "ok");
+            return ([new Snapshot("grok", now, end, percent, 100 - percent, (end - start).TotalMinutes)], "ok");
         }
-        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or JsonException or KeyNotFoundException or FormatException or InvalidOperationException) { return ([], "Grok billing could not be read."); }
+        catch (Exception exception) when (exception is KeyNotFoundException or FormatException or InvalidOperationException or ArgumentNullException) { return ([], "Grok billing could not be read."); }
     }
 
     /// <summary>Uses the official `agy usage --json` command, as the Mac app does. One reading per

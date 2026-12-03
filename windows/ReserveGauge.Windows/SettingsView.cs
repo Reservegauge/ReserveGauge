@@ -50,7 +50,12 @@ internal static class SettingsView
         if (enabled.Count == 0) { display.Children.Add(Theme.Label("Switch a provider on above.", 11, Theme.Tertiary)); }
         display.Children.Add(Rule());
         display.Children.Add(Gap(Theme.Label("Taskbar preview", 12, Theme.Secondary), 0, 6));
-        display.Children.Add(new Border { Background = Theme.Track, CornerRadius = new CornerRadius(8), Height = 44, HorizontalAlignment = System.Windows.HorizontalAlignment.Left, Padding = new Thickness(4, 0, 4, 0), Child = StripWindow.Cells(snapshots) });
+        display.Children.Add(new Border { Background = Theme.Track, CornerRadius = new CornerRadius(8), Height = 44, HorizontalAlignment = System.Windows.HorizontalAlignment.Left, Padding = new Thickness(4, 0, 4, 0), Child = StripWindow.Cells(snapshots, size: settings.StripSize) });
+        Choices(display, "Size", "size", settings.StripSize, size => { settings.StripSize = size; changed(false); });
+        display.Children.Add(Gap(Theme.Label("Auto uses the fullest size that fits without covering an app. Hover small sizes for the details.", 11, Theme.Tertiary), 5, 0));
+        Choices(display, "Spacing", "spacing", settings.StripSpacing, spacing => { settings.StripSpacing = spacing; changed(false); });
+        Choices(display, "Position", "position", settings.StripPosition, position => { settings.StripPosition = position; changed(false); }, StripPosition.Custom);
+        display.Children.Add(Gap(Theme.Label(settings.StripPosition == StripPosition.Custom ? "Placed by dragging. Pick another position to reset." : "Or drag the readings along the taskbar.", 11, Theme.Tertiary), 5, 0));
         display.Children.Add(Gap(Theme.Label("Taskbar window", 12, Theme.Secondary), 12, 6));
         var windows = new StackPanel { Orientation = Orientation.Horizontal };
         windows.Children.Add(Theme.Segment("Weekly", "window", settings.StripShowsLongWindow, () => { settings.StripShowsLongWindow = true; changed(false); }));
@@ -68,6 +73,17 @@ internal static class SettingsView
             changed(false); // Re-reads the registry, so the box shows what really happened.
         }));
         into.Children.Add(Theme.CardOf(general));
+    }
+
+    private static void Choices<T>(StackPanel into, string title, string group, T selected, Action<T> chosen, params T[] hidden) where T : struct, Enum
+    {
+        into.Children.Add(Gap(Theme.Label(title, 12, Theme.Secondary), 12, 6));
+        var row = new WrapPanel();
+        foreach (var value in Enum.GetValues<T>().Except(hidden))
+        {
+            row.Children.Add(Theme.Segment(value.ToString(), group, value.Equals(selected), () => chosen(value)));
+        }
+        into.Children.Add(row);
     }
 
     private static StackPanel Section(string title)

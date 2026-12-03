@@ -14,6 +14,18 @@ Nothing else needs installing. Click the readings in the taskbar to open the
 dashboard and click them again to close it. Right-click them for a menu. The
 sliders button opens settings, including Start with Windows.
 
+The readings show only providers that have given a reading, and never cover an
+app icon. On Auto they sit beside the clock; if apps crowd that space they use
+free space further left, in a smaller size if needed, and failing that sit just
+above the taskbar. Settings offer four sizes (Full, Short, Compact, Tiny), three
+spacings and a position (Auto, Left, Right, Above). You can also drag the
+readings along the taskbar. Hover a small size for the window and reset time.
+
+Each reading carries its provider's own mark. Those marks are trademarks of
+OpenAI, Anthropic, xAI and Google, used only to say whose quota is shown; the
+Apache licence does not cover them, and ReserveGauge is not affiliated with or
+endorsed by those companies.
+
 The dashboard is see-through on Windows 11 22H2 or later. Older builds, and PCs
 with transparency effects switched off, show it solid.
 
@@ -32,7 +44,10 @@ Each provider is read with the sign-in already on your PC. The Claude and Grok
 tokens are sent only to that provider's own usage endpoint. Codex and Antigravity
 are read through their own CLIs. Claude's sign-in lapses every few hours; when it
 does, ReserveGauge asks Claude Code for its usage report in the background.
-Renewal requires a successful zero-turn report and a current sign-in.
+Renewal requires a successful zero-turn report and a current sign-in. Grok's
+sign-in lapses too; ReserveGauge then asks the Grok CLI to list its models, which
+renews it without a model request. Grok plans with weekly credits show a weekly
+window.
 ReserveGauge does not store or log credentials,
 and has no analytics. Readings and settings stay in `%LOCALAPPDATA%\ReserveGauge`.
 
@@ -40,8 +55,9 @@ and has no analytics. Readings and settings stay in `%LOCALAPPDATA%\ReserveGauge
 
 - Forecasts are a straight line from recent use. The Mac app also learns your
   usual pattern, so expect Windows to look harsher after a busy few hours.
-- The strip sits left of the tray on the primary, bottom taskbar. With a very full
-  taskbar it can overlap app buttons. It hides behind full-screen apps.
+- The strip uses the primary, bottom taskbar only. It finds the app buttons through
+  Windows accessibility; anything that does not report itself that way may not be
+  avoided. It hides behind full-screen apps.
 - No charts, alerts, spend tracking or running-agent list yet.
 
 ## Build

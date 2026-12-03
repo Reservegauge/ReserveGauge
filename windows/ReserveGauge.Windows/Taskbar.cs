@@ -1,8 +1,14 @@
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Windows.Automation;
 
 namespace ReserveGauge.Windows;
+
+/// <param name="At">Top-left in device pixels.</param>
+/// <param name="Look">Which of the offered sizes fits.</param>
+/// <param name="Off">Whether it lies outside the taskbar.</param>
+internal readonly record struct Spot(Point At, int Look, bool Off);
 
 /// <summary>Where the strip belongs: inside the primary taskbar, immediately left of the notification area.
 /// All rectangles are in device pixels.</summary>
@@ -10,26 +16,113 @@ internal static class Taskbar
 {
     private const int Gap = 8;
 
-    /// <summary>Top-left for a strip of this size, or null when it should not be on screen.</summary>
-    internal static Point? Place(Rectangle screen, Rectangle bar, Rectangle? tray, Size strip, bool fullScreenAppInFront)
+    /// <summary>The best home for the readings, or null when they should not be on screen. They never cover an
+    /// app button: the first look that fits a free stretch of the taskbar wins, else the first sits just off it.</summary>
+    /// <param name="looks">The sizes the readings can be drawn at, most preferred first.</param>
+    /// <param name="offset">For a dragged position: the left edge as a fraction of the taskbar's width.</param>
+    internal static Spot? Fit(Rectangle screen, Rectangle bar, Rectangle? tray, IReadOnlyList<Size> looks, bool fullScreenAppInFront,
+        IReadOnlyList<Rectangle>? buttons = null, StripPosition position = StripPosition.Auto, double offset = 0)
     {
         if (fullScreenAppInFront || bar.Width < bar.Height) { return null; }
         // An auto-hidden taskbar is parked almost entirely off screen.
         if (Rectangle.Intersect(screen, bar).Height < bar.Height / 2) { return null; }
-        var right = tray is { Width: > 0 } t && t.Left > bar.Left && t.Left < bar.Right ? t.Left : bar.Right - 330;
-        var left = right - strip.Width - Gap;
-        return left < bar.Left ? null : new Point(left, bar.Top + (bar.Height - strip.Height) / 2);
+        var end = tray is { Width: > 0 } t && t.Left > bar.Left && t.Left < bar.Right ? t.Left : bar.Right - 330;
+        var free = Free(bar, end, buttons ?? []);
+        int Dragged(int width) => Math.Clamp(bar.Left + (int)Math.Round(offset * bar.Width), bar.Left, Math.Max(bar.Left, end - width));
+
+        for (var look = 0; look < looks.Count && position != StripPosition.Above; look++)
+        {
+            var size = looks[look];
+            var roomy = free.Where(f => f.End - f.Start >= size.Width + Gap).ToList();
+            // Beside the clock they hug the tray; anywhere further left they start where the space does.
+            int Aligned((int Start, int End) f) => f.End == end ? f.End - size.Width - Gap : f.Start + Gap;
+            int? left = position switch
+            {
+                StripPosition.Right => roomy.Where(f => f.End == end).Select(f => (int?)(f.End - size.Width - Gap)).FirstOrDefault(),
+                StripPosition.Left => roomy.Where(f => f.Start < bar.Left + bar.Width / 2).Select(f => (int?)(f.Start + Gap)).FirstOrDefault(),
+                StripPosition.Custom => Settle(free, Dragged(size.Width), size.Width),
+                _ => roomy.AsEnumerable().Reverse().Select(f => (int?)Aligned(f)).FirstOrDefault(),
+            };
+            if (left is { } x) { return new Spot(new Point(x, bar.Top + (bar.Height - size.Height) / 2), look, false); }
+        }
+
+        var first = looks[0];
+        var across = position switch
+        {
+            StripPosition.Left => bar.Left + Gap,
+            StripPosition.Custom => Dragged(first.Width),
+            _ => bar.Right - first.Width - Gap,
+        };
+        return new Spot(new Point(across, bar.Top > screen.Top ? bar.Top - first.Height - Gap : bar.Bottom + Gap), 0, true);
+    }
+
+    /// <summary>Where a dragged strip comes to rest: where it was left, or slid up to half its width into the
+    /// nearest space when it clips an app.</summary>
+    private static int? Settle(List<(int Start, int End)> free, int wanted, int width) => free
+        .Where(f => f.End - f.Start >= width)
+        .Select(f => (int?)Math.Clamp(wanted, f.Start, f.End - width))
+        .Where(x => Math.Abs(x!.Value - wanted) <= width / 2)
+        .MinBy(x => Math.Abs(x!.Value - wanted));
+
+    /// <summary>The stretches of the taskbar before the tray that no button occupies, left to right.</summary>
+    private static List<(int Start, int End)> Free(Rectangle bar, int end, IReadOnlyList<Rectangle> buttons)
+    {
+        var free = new List<(int Start, int End)>();
+        var from = bar.Left;
+        // A "button" as wide as half the taskbar is a container, and one starting past the tray belongs to it.
+        foreach (var b in buttons.Where(b => b.Width < bar.Width / 2 && b.Left < end && b.Bottom > bar.Top && b.Top < bar.Bottom).OrderBy(b => b.Left))
+        {
+            if (b.Left > from) { free.Add((from, b.Left)); }
+            from = Math.Max(from, b.Right);
+        }
+        if (end > from) { free.Add((from, end)); }
+        return free;
+    }
+
+    /// <summary>The primary taskbar, or null when there is none.</summary>
+    internal static Rectangle? Bar() => FindWindow("Shell_TrayWnd", null) is var bar && bar != 0 && TryRect(bar, out var rect) ? rect : null;
+
+    private static volatile Rectangle[] knownButtons = [];
+    private static int reading;
+
+    /// <summary>The taskbar's buttons as last seen. Asking Explorer takes tens of milliseconds, so it
+    /// happens off the UI thread and the answer is used from the next tick.</summary>
+    private static Rectangle[] Buttons(nint bar)
+    {
+        if (Interlocked.Exchange(ref reading, 1) == 0)
+        {
+            _ = Task.Run(() =>
+            {
+                try { knownButtons = ReadButtons(bar); }
+                // Explorer restarting or busy: keep the last answer and ask again next tick.
+                catch (Exception e) when (e is ElementNotAvailableException or COMException or InvalidOperationException or TimeoutException) { }
+                finally { Volatile.Write(ref reading, 0); }
+            });
+        }
+        return knownButtons;
+    }
+
+    internal static Rectangle[] ReadButtons(nint bar)
+    {
+        var found = AutomationElement.FromHandle(bar).FindAll(TreeScope.Descendants,
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+        return found.Cast<AutomationElement>()
+            .Select(element => element.Current.BoundingRectangle)
+            .Where(r => !r.IsEmpty && r.Width > 0 && r.Height > 0)
+            .Select(r => new Rectangle((int)r.X, (int)r.Y, (int)r.Width, (int)r.Height))
+            .ToArray();
     }
 
     /// <summary>The position right now, or null to hide. <paramref name="own"/> is the strip's own handle.</summary>
-    internal static Point? Locate(Size strip, nint own)
+    internal static Spot? Locate(IReadOnlyList<Size> looks, nint own)
     {
         var screen = System.Windows.Forms.Screen.PrimaryScreen?.Bounds ?? Rectangle.Empty;
         var bar = FindWindow("Shell_TrayWnd", null);
         if (bar == 0 || !TryRect(bar, out var barRect)) { return null; }
         var notify = FindWindowEx(bar, 0, "TrayNotifyWnd", null);
         Rectangle? tray = notify != 0 && TryRect(notify, out var trayRect) ? trayRect : null;
-        return Place(screen, barRect, tray, strip, FullScreenAppInFront(screen, own));
+        var settings = AppSettings.Current;
+        return Fit(screen, barRect, tray, looks, FullScreenAppInFront(screen, own), Buttons(bar), settings.StripPosition, settings.StripOffset);
     }
 
     /// <summary>The primary taskbar's height in device pixels, or null when there is none.</summary>

@@ -33,6 +33,18 @@ var restoredSession = session with { Timestamp = now.AddSeconds(1), ReportedWind
 Check("a new complete report can restore five-hour quota",
     QuotaWindow.For("codex", [session, weekly, restoredSession], now.AddSeconds(1)).Count == 2);
 
+// Grok accounts on unified billing report a weekly credit percentage; their monthly view reads zero allowance.
+using var grokWeekly = JsonDocument.Parse("""{"config":{"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","start":"2026-11-27T20:10:29Z","end":"2026-12-04T20:10:29Z"},"creditUsagePercent":2}}""");
+using var grokMonthly = JsonDocument.Parse("""{"config":{"monthlyLimit":{"val":200},"used":{"val":50},"billingPeriodStart":"2026-12-01T00:00:00Z","billingPeriodEnd":"2027-01-01T00:00:00Z"}}""");
+using var grokNothing = JsonDocument.Parse("""{"config":{"monthlyLimit":{"val":0},"used":{"val":0},"billingPeriodStart":"2026-12-01T00:00:00Z","billingPeriodEnd":"2027-01-01T00:00:00Z"}}""");
+Check("Grok weekly credits are read as a seven-day window",
+    ProviderFetcher.ParseGrokCredits(grokWeekly.RootElement, now) is { UsedPercent: 2, RemainingPercent: 98, WindowLabel: "7d" } credit
+    && credit.ResetAt == new DateTimeOffset(2026, 12, 4, 20, 10, 29, TimeSpan.Zero));
+Check("a Grok reply without a credit percentage falls back to the monthly allowance",
+    ProviderFetcher.ParseGrokCredits(grokMonthly.RootElement, now) is null
+    && ProviderFetcher.ParseGrokMonthly(grokMonthly.RootElement, now) is { Snapshots: [{ UsedPercent: 25 }] }
+    && ProviderFetcher.ParseGrokMonthly(grokNothing.RootElement, now) is { Snapshots: [], Status: "This Grok account reports no monthly allowance." });
+
 using var claudeWeekly = JsonDocument.Parse("""{"five_hour":null,"seven_day":{"utilization":20,"resets_at":"2030-01-01T00:00:00Z"}}""");
 using var claudeBroken = JsonDocument.Parse("""{"five_hour":{"utilization":null},"seven_day":{"utilization":20,"resets_at":"2030-01-01T00:00:00Z"}}""");
 Check("Claude weekly-only and malformed-window responses are distinct",
@@ -118,6 +130,18 @@ try
     var failed = await ClaudeSignIn.TokenAsync(credentials, Renewing(() => { }), now);
     var again = await ClaudeSignIn.TokenAsync(credentials, Renewing(() => { }), now.AddMinutes(1));
     Check("a failed renewal says to sign in and is not retried at once", failed.Token is null && again.Token is null && failed.Problem.Contains("claude auth login") && renewals == 1);
+    var grokAuth = Path.Combine(folder, "grok-auth.json");
+    void GrokSignedIn(string token, DateTimeOffset until) => File.WriteAllText(grokAuth, $$$"""{"https://auth.x.ai::fixture":{"key":"{{{token}}}","expires_at":"{{{until.UtcDateTime:yyyy-MM-ddTHH:mm:ss.fffffff}}}00Z"}}""");
+    GrokSignIn.ForgetAttempts(); renewals = 0;
+    GrokSignedIn("fresh", now.AddHours(1));
+    Check("a current Grok token is used without launching Grok", await GrokSignIn.TokenAsync(grokAuth, Renewing(() => { }), now) is { Token: "fresh" } && renewals == 0);
+    GrokSignedIn("old", now.AddHours(-19));
+    Check("an expired Grok token is renewed through the Grok CLI", await GrokSignIn.TokenAsync(grokAuth, Renewing(() => GrokSignedIn("renewed", now.AddHours(6))), now) is { Token: "renewed" } && renewals == 1);
+    GrokSignIn.ForgetAttempts(); GrokSignedIn("old", now.AddHours(-1)); renewals = 0;
+    var grokFailed = await GrokSignIn.TokenAsync(grokAuth, Renewing(() => { }), now);
+    var grokAgain = await GrokSignIn.TokenAsync(grokAuth, Renewing(() => { }), now.AddMinutes(1));
+    Check("a failed Grok renewal says to sign in and is not retried at once", grokFailed.Token is null && grokAgain.Token is null && grokFailed.Problem.Contains("grok login") && renewals == 1);
+
     var inherited = ProviderFetcher.Command("claude");
     inherited.Environment["ANTHROPIC_BASE_URL"] = "x"; inherited.Environment["CLAUDE_CODE_SESSION_ID"] = "x"; inherited.Environment["CLAUDE_CODE_GIT_BASH_PATH"] = "x";
     var clean = ClaudeSignIn.Isolated(inherited).Environment;
@@ -127,11 +151,33 @@ finally { Directory.Delete(folder, recursive: true); }
 
 var screen = new Rectangle(0, 0, 1920, 1080);
 var bar = new Rectangle(0, 1032, 1920, 48);
-var size = new Size(300, 40);
-Check("the strip sits just left of the tray", Taskbar.Place(screen, bar, new Rectangle(1600, 1032, 320, 48), size, false) == new Point(1292, 1036));
-Check("a wider tray pushes the strip left", Taskbar.Place(screen, bar, new Rectangle(1400, 1032, 520, 48), size, false)?.X == 1092);
-Check("hidden behind a full-screen app", Taskbar.Place(screen, bar, null, size, true) is null);
-Check("hidden with an auto-hidden taskbar", Taskbar.Place(screen, new Rectangle(0, 1078, 1920, 48), null, size, false) is null);
+var tray = new Rectangle(1600, 1032, 320, 48);
+Size[] looks = [new(300, 40), new(150, 40)];
+Spot? Fit(StripPosition position, double offset, params Rectangle[] buttons) => Taskbar.Fit(screen, bar, tray, looks, false, buttons, position, offset);
+Spot? Auto(params Rectangle[] buttons) => Fit(StripPosition.Auto, 0, buttons);
+Spot On(int x, int look = 0) => new(new Point(x, 1036), look, false);
+Spot Above(int x) => new(new Point(x, 984), 0, true);
+Check("the strip sits just left of the tray", Auto() == On(1292));
+Check("a wider tray pushes the strip left", Taskbar.Fit(screen, bar, new Rectangle(1400, 1032, 520, 48), looks, false)?.At.X == 1092);
+Check("hidden behind a full-screen app", Taskbar.Fit(screen, bar, null, looks, true) is null);
+Check("hidden with an auto-hidden taskbar", Taskbar.Fit(screen, new Rectangle(0, 1078, 1920, 48), null, looks, false) is null);
+Check("app buttons that stop short of the strip leave it on the taskbar", Auto(new Rectangle(1200, 1032, 60, 48)) == On(1292));
+Check("tray buttons are not app buttons", Auto(new Rectangle(1620, 1032, 40, 48)) == On(1292));
+// Centred icons with the weather widget on the left: no room by the clock, plenty in between.
+Rectangle[] centred = [new(0, 1032, 140, 48), new(500, 1032, 440, 48), new(940, 1032, 440, 48), new(1380, 1032, 180, 48)];
+Check("a full clock side sends the readings to the free space on the left", Auto(centred) == On(148));
+Check("with less room a smaller look stays on the taskbar", Auto(new Rectangle(0, 1032, 700, 48), new Rectangle(700, 1032, 700, 48)) == On(1442, 1));
+Rectangle[] packed = [new(0, 1032, 800, 48), new(800, 1032, 750, 48)];
+Check("the strip never covers an app button: with no room it sits above the taskbar", Auto(packed) == Above(1612));
+Check("choosing the clock side keeps them there", Fit(StripPosition.Right, 0, centred) == Above(1612));
+Check("choosing the left uses the left", Fit(StripPosition.Left, 0) == On(8));
+Check("choosing above leaves the taskbar alone", Fit(StripPosition.Above, 0) == Above(1612));
+Check("a dragged position is kept when it is free", Fit(StripPosition.Custom, 0.25) == On(480));
+Check("a drag that just clips an app slides into the space beside it", Fit(StripPosition.Custom, 0.25, new Rectangle(700, 1032, 200, 48)) == On(400));
+Check("a dragged position over an app moves just above it", Fit(StripPosition.Custom, 0.25, new Rectangle(500, 1032, 600, 48)) is { Off: true, At.X: 480 });
+Check("above a taskbar at the top means below it", Taskbar.Fit(screen, new Rectangle(0, 0, 1920, 48), new Rectangle(1600, 0, 320, 48), looks, false, [new Rectangle(0, 0, 800, 48), new Rectangle(800, 0, 750, 48)])?.At == new Point(1612, 56));
+var onlyCodex = new[] { new Snapshot("codex", DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddDays(1), 10, 90, 10080) };
+Check("providers never read take no taskbar space", StripWindow.Shown(new AppSettings(), onlyCodex).Select(p => p.Key).SequenceEqual(["codex"]));
 
 Console.WriteLine(failures == 0 ? "All checks passed." : $"{failures} check(s) failed.");
 return failures == 0 ? 0 : 1;
