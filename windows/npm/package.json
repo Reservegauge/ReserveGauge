@@ -12,7 +12,7 @@
   "scripts": { "test": "node --test test.mjs" },
   "reservegauge": {
     "url": "https://github.com/Reservegauge/ReserveGauge/releases/download/windows-v0.1.8-preview.1/ReserveGauge-Windows-preview.zip",
-    "sha256": "6a76da3945ea183c9fe151dfe3e928f5beef02bad17fbf484aa42d2fffc182de",
+    "sha256": "e54313733ee54348161f1c4f46f2390c343834030c74dce66a317a0d6e59e2d8",
     "countUrl": "https://reservegauge.com/download/windows?utm_source=npm"
   }
 }
