@@ -1,24 +1,57 @@
-# ReserveGauge
+<p align="center">
+  <img src="https://reservegauge.com/assets/icon-256.png" width="96" alt="">
+</p>
 
-ReserveGauge is a free macOS menu-bar app for tracking AI coding quotas. It shows usage, reset times and forecasts for supported accounts. It reads Codex, Claude Code, Grok, GitHub Copilot and Google Antigravity. Antigravity shows quota by model group.
+<h1 align="center">ReserveGauge</h1>
 
-![ReserveGauge menu-bar forecast](https://reservegauge.com/assets/shots/popover-demo.webp)
+<p align="center">
+  See how much of your AI coding limits is left, when they reset,<br>
+  and whether your current pace will get you there.
+</p>
 
-## Install
+<p align="center">
+  <a href="https://reservegauge.com">Website</a> ·
+  <a href="https://github.com/Reservegauge/ReserveGauge/releases/latest">Download for Mac</a> ·
+  <a href="https://github.com/Reservegauge/ReserveGauge/releases/tag/windows-v0.1.7-preview.1">Windows preview</a>
+</p>
 
-[Download the notarised DMG](https://github.com/Reservegauge/ReserveGauge/releases/latest) or install with Homebrew.
+<p align="center">
+  <img src="https://reservegauge.com/assets/shots/popover-demo.webp" width="330" alt="ReserveGauge on macOS showing Codex and Claude Code quota left, reset times and forecasts">
+  &nbsp;
+  <img src="assets/readme/windows.webp" width="400" alt="ReserveGauge on Windows showing its dashboard above the taskbar readings">
+</p>
+
+<p align="center"><sub>Mac and Windows, with example data.</sub></p>
+
+ReserveGauge is free. It sits in the macOS menu bar or the Windows taskbar and reads your quota using the sign-ins already on your computer.
+
+| Provider | macOS | Windows preview |
+|---|:---:|:---:|
+| Codex | ✓ | ✓ |
+| Claude Code | ✓ | ✓ |
+| Grok | ✓ | ✓ |
+| Google Antigravity | ✓ | ✓ |
+| GitHub Copilot | ✓ | |
+
+## Install on macOS
+
+[Download the notarised DMG](https://github.com/Reservegauge/ReserveGauge/releases/latest), or use Homebrew:
 
 ```sh
 brew install --cask Reservegauge/tap/reservegauge
 ```
 
-The official app supports macOS 13 Ventura or later on Apple Silicon and Intel.
+You need macOS 13 Ventura or later, on Apple Silicon or Intel.
 
-## Windows (preview)
+## Install on Windows
 
-An early Windows 11 version shows what is left of your Codex, Claude Code, Grok and Google Antigravity quota in the taskbar. [Download the preview](https://github.com/Reservegauge/ReserveGauge/releases/tag/windows-v0.1.7-preview.1), unzip it and run `ReserveGauge.exe`. It is not code-signed yet, so Windows SmartScreen will warn before the first run. See [windows/README.md](windows/README.md) for setup, limits and how to build it.
+![Windows taskbar readings for four providers](assets/readme/windows-strip.png)
 
-## Build from source
+[Download the preview](https://github.com/Reservegauge/ReserveGauge/releases/tag/windows-v0.1.7-preview.1), unzip it and run `ReserveGauge.exe`. It is built for Windows 11 and is not code-signed yet, so SmartScreen will warn you before the first run.
+
+The taskbar readings stay clear of your app icons. You can choose their size, spacing and position, or drag them along the taskbar. [windows/README.md](windows/README.md) covers setup, limits and building it yourself.
+
+## Build the Mac app
 
 The [v1.0.133 source snapshot](https://github.com/Reservegauge/ReserveGauge/tree/v1.0.133-source) matches the app changes in the [signed release](https://github.com/Reservegauge/ReserveGauge/releases/tag/v1.0.133). The public build script creates a separate local app.
 
@@ -50,12 +83,14 @@ bash Tools/test-claude-readonly-auth.sh
 bash Tools/test-storage-locks.sh
 ```
 
-## Privacy and contributions
+## Privacy
 
-Usage history stays on your Mac. The collectors send provider credentials to the service they belong to. The [privacy policy](https://reservegauge.com/privacy) describes the official app and website.
+Your usage history stays on your computer. Each provider's sign-in is sent only to that provider. The [privacy policy](https://reservegauge.com/privacy) covers the official app and website.
 
-Report bugs and propose changes through [GitHub Issues](https://github.com/Reservegauge/ReserveGauge/issues). Include the app version, macOS version and provider, with account details and credentials removed. For security reports, see [SECURITY.md](SECURITY.md).
+## Bugs and changes
+
+Open a [GitHub issue](https://github.com/Reservegauge/ReserveGauge/issues) with the app version, your operating system and the provider. Remove account details and credentials first. For security reports, see [SECURITY.md](SECURITY.md).
 
 ## Licence
 
-The source is available under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) and the [Sparkle licence and third-party notices](LICENSES/Sparkle.txt).
+The source is available under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) and the [Sparkle licence and third-party notices](LICENSES/Sparkle.txt). Provider names and logos are trademarks of their owners. They identify each service, and ReserveGauge is not affiliated with those companies.
