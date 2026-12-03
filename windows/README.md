@@ -9,6 +9,9 @@ download is not code-signed, so Windows SmartScreen will warn before first run.
 
 ## Run it
 
+With Node.js 18 or later, `npx -y reservegauge --start` downloads, checks and starts it
+([installer](npm/README.md)). Or:
+
 Download `ReserveGauge-Windows-preview.zip`, unzip it and run `ReserveGauge.exe`.
 Nothing else needs installing. Click the readings in the taskbar to open the
 dashboard and click them again to close it. Right-click them for a menu. The
