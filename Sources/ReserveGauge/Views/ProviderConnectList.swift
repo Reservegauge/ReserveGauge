@@ -14,23 +14,35 @@ struct ProviderConnectList: View {
                     health: state.providerHealth[provider], snapshots: state.workingSnapshots,
                     demoMode: state.settings.demoMode,
                     unavailableQuotaReason: state.quotaUnavailableReasons[provider])
-                HStack(alignment: .top, spacing: 7) {
-                    Image(systemName: status.isSuccess ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 11))
-                        .foregroundStyle(status.isSuccess ? Theme.safe : Theme.textTertiary)
-                        .frame(width: 14)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(provider.displayName)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Theme.textSecondary)
-                        Text(status.text)
-                            .font(.system(size: 10))
-                            .foregroundStyle(status.isSuccess ? Theme.textTertiary : Theme.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 0)
+                connectionRow(name: provider.displayName) {
+                    Text(status.text)
+                        .font(.system(size: 10))
+                        .foregroundStyle(status.isSuccess ? Theme.safe : Theme.textSecondary)
                 }
             }
+            if state.settings.trackedDisplayProviders.contains(.antigravity) {
+                connectionRow(name: DisplayProvider.antigravity.name) {
+                    if case .unavailable(let message) = state.antigravityUsage {
+                        Text(message)
+                            .font(.system(size: 10))
+                            .foregroundStyle(Theme.textSecondary)
+                    } else {
+                        ProviderReadingLabel(freshness: state.antigravityFreshnessLabel(), source: "CLI")
+                    }
+                }
+            }
+        }
+    }
+
+    private func connectionRow<Status: View>(name: String, @ViewBuilder status: () -> Status) -> some View {
+        HStack(alignment: .top, spacing: 7) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(name)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.textSecondary)
+                status().fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
         }
     }
 }

@@ -105,6 +105,44 @@ func scenarioRegressionChecks(_ check: (String, Bool) -> Void) {
     check("scenario fallback identifies unmeasured ratio", fallback?.assumptions.joined().contains("Not measured") == true)
     check("scenario fallback recalculates run-out", fallback?.runOutAt != nil)
     check("scenario speed remains explicitly default", defaults.first { $0.title == "Fast Mode on" }?.evidenceLabel == "Default speed estimate")
+    f.runOutAt = now.addingTimeInterval(3600)
+    f.resetAt = nil
+    var comparison = fallback
+    comparison?.runOutAt = now.addingTimeInterval(3600 + 249 * 60)
+    check("what-if compares run-out against the current forecast in elapsed time",
+          comparison?.comparison(to: f) == .runOutShift(249 * 60))
+    comparison?.runOutAt = now.addingTimeInterval(3000)
+    check("what-if reports an earlier run-out with a negative delta",
+          comparison?.comparison(to: f) == .runOutShift(-600))
+    comparison?.runOutAt = now.addingTimeInterval(3630)
+    check("what-if avoids a headline for sub-minute differences", comparison?.comparison(to: f) == nil)
+    f.resetAt = now.addingTimeInterval(3 * 86_400 + 3600)
+    comparison?.runOutAt = now.addingTimeInterval(86_400 + 3600)
+    check("what-if compares both run-outs against their shared reset",
+          comparison?.comparison(to: f) == .runOutBeforeReset(scenarioEarly: 2 * 86_400, currentEarly: 3 * 86_400))
+    comparison?.runOutAt = now
+    check("what-if uses the same reset when a scenario runs out earlier",
+          comparison?.comparison(to: f) == .runOutBeforeReset(scenarioEarly: 3 * 86_400 + 3600, currentEarly: 3 * 86_400))
+    check("what-if identifies a scenario that avoids the baseline crossing",
+          lower?.comparison(to: f) == .staysWithinLimit)
+    f.runOutAt = nil
+    f.projectedUsedAtReset = 97
+    check("what-if compares two viable projections as percentage points",
+          lower?.comparison(to: f) == .quotaChange(17))
+    check("what-if identifies a newly introduced run-out",
+          fallback?.comparison(to: f) == .hitsLimit)
+    check("what-if a later crossing still presents a run-out before reset",
+          fallback?.limitOutcome == .runsOutBeforeReset)
+    check("what-if an observed lower effort can remain within quota",
+          lower?.limitOutcome == .withinLimit)
+    var boundary = lower
+    boundary?.projectedUsedAtReset = 100
+    check("what-if distinguishes arriving at reset with no quota left", boundary?.limitOutcome == .atLimitAtReset)
+    boundary?.projectedUsedAtReset = 105
+    check("what-if a projection beyond quota never reads safe without a run-out date",
+          boundary?.limitOutcome == .overLimitByReset)
+    boundary?.projectedUsedAtReset = nil
+    check("what-if missing projection never reads safe", boundary?.limitOutcome == .unknown)
     f.status = .limited
     check("scenario known limit suppresses guesses", ScenarioEngine.scenarios(forecast: f, snapshot: snapshot, history: history, now: now).isEmpty)
 }

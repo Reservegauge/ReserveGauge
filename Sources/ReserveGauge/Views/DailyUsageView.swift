@@ -4,11 +4,8 @@ import SwiftUI
 struct DailyUsageView: View {
     @EnvironmentObject var state: AppState
 
-    private var providers: [Provider] {
-        state.sortedEnabledProviders.filter { state.hasUsageHistory($0) }
-    }
-
     var body: some View {
+        let providers = Set(state.dashboardHistoryProviders)
         if !providers.isEmpty {
             Card {
                 VStack(alignment: .leading, spacing: 12) {
@@ -17,13 +14,19 @@ struct DailyUsageView: View {
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(Theme.textPrimary)
                         Spacer()
-                        if state.settings.showSpendTracking {
+                        if state.settings.showSpendTracking && !state.settings.demoMode {
                             Text("Today \(state.spendTodayTotal) · 30d \(state.spendLast30DaysTotal)")
                                 .font(.monoNumber(11, weight: .semibold))
                                 .foregroundStyle(Theme.textPrimary)
                         }
                     }
-                    ForEach(providers, id: \.self) { providerRow($0) }
+                    ForEach(state.settings.dashboardProviders) { item in
+                        if let provider = item.forecastProvider, providers.contains(provider) {
+                            providerRow(provider)
+                        } else {
+                            NoDashboardHistoryRow(provider: item)
+                        }
+                    }
                     if let peak = state.peakUsageWindowLabel {
                         HStack(spacing: 5) {
                             Image(systemName: "clock.badge")
@@ -86,5 +89,23 @@ struct DailyUsageView: View {
             }
             .frame(height: 70, alignment: .bottom)
         }
+    }
+}
+
+/// Quota-only providers can be visible without a fabricated token history.
+struct NoDashboardHistoryRow: View {
+    let provider: DisplayProvider
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(provider.name)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Theme.textSecondary)
+            Spacer(minLength: 6)
+            Text("No local history")
+                .font(.system(size: 10))
+                .foregroundStyle(Theme.textTertiary)
+        }
+        .accessibilityElement(children: .combine)
     }
 }

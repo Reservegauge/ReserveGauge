@@ -4,7 +4,11 @@ import SwiftUI
 struct DashboardContent: View {
     @EnvironmentObject var state: AppState
 
-    private var hasData: Bool { !state.workingSnapshots.isEmpty || !state.quotaUnavailableReasons.isEmpty }
+    private var hasData: Bool {
+        let providers = Set(state.dashboardForecastProviders)
+        return state.workingSnapshots.contains { providers.contains($0.provider) }
+            || state.quotaUnavailableReasons.keys.contains { providers.contains($0) }
+    }
 
     var body: some View {
         let settings = state.settings
@@ -14,13 +18,15 @@ struct DashboardContent: View {
             return state.primaryForecast(provider) != nil || state.longForecast(provider) != nil
                 || state.quotaUnavailableReasons[provider] != nil
         }
-        let showsSections = hasData && DashboardSection.allCases.contains { !settings.hiddenDashboardSections.contains($0) }
-        let showsAgents = settings.activityOrbEnabled && settings.showAgentsInApp
+        let hidden = settings.hiddenDashboardSections
+        let showsDetail = !hidden.contains(.forecast) && (hasData || selected.contains(.antigravity))
+        let showsSections = showsDetail || (hasData && DashboardSection.allCases.contains { !hidden.contains($0) })
+        let showsAgents = settings.showsDashboardAgents
 
         VStack(alignment: .leading, spacing: 12) {
             AgentsCard(monitor: state.activityMonitor)
             if !cards.isEmpty { providerCards(cards) }
-            if showsSections { sections }
+            if showsSections { sections(showDetail: showsDetail) }
             if cards.isEmpty && !showsSections {
                 if !hasData && (!selected.isEmpty || settings.trackedDisplayProviders.isEmpty) {
                     EmptyStateView(onEnableDemo: { state.setDemoMode(true) })
@@ -44,23 +50,23 @@ struct DashboardContent: View {
                     ProviderSummaryCard(provider: provider)
                 } else if item == .antigravity {
                     AntigravityUsageCard(
-                        usage: state.antigravityUsage.forDashboard(
-                            showPartnerModels: state.settings.showAntigravityPartnerModels),
-                        showRemaining: state.settings.showRemaining)
+                        usage: state.antigravityDashboardUsage,
+                        showRemaining: state.settings.showRemaining,
+                        freshness: state.antigravityFreshnessLabel())
                 }
             }
         }
     }
 
     @ViewBuilder
-    private var sections: some View {
+    private func sections(showDetail: Bool) -> some View {
         let hidden = state.settings.hiddenDashboardSections
-        if !hidden.contains(.otherAccounts) { OtherAccountsCard() }
-        if !hidden.contains(.forecast) { ForecastCard() }
-        if !hidden.contains(.scenarios) { ScenarioCard() }
-        if !hidden.contains(.recommendations) { RecommendationView() }
-        if !hidden.contains(.extraUsage) { ExtraUsageView() }
-        if !hidden.contains(.trends) { TrendsView() }
-        if !hidden.contains(.dailyUsage) { DailyUsageView() }
+        if hasData, !hidden.contains(.otherAccounts) { OtherAccountsCard() }
+        if showDetail { ForecastCard() }
+        if hasData, !hidden.contains(.scenarios) { ScenarioCard() }
+        if hasData, !hidden.contains(.recommendations) { RecommendationView() }
+        if hasData, state.settings.dashboardProviders.contains(.claude), !hidden.contains(.extraUsage) { ExtraUsageView() }
+        if hasData, !hidden.contains(.trends) { TrendsView() }
+        if hasData, !hidden.contains(.dailyUsage) { DailyUsageView() }
     }
 }

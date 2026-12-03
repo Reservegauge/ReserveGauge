@@ -4,6 +4,7 @@ struct ProviderSummaryCard: View {
     @EnvironmentObject var state: AppState
     var provider: Provider
 
+    private var displayProvider: DisplayProvider? { DisplayProvider(rawValue: provider.rawValue) }
     private var five: ForecastResult? { state.primaryForecast(provider) }
     private var long: ForecastResult? { state.longForecast(provider) }
     /// The pill reflects the WORST window so it can't say "Safe" while the weekly
@@ -22,15 +23,13 @@ struct ProviderSummaryCard: View {
     }
     private var sonnetSnapshot: UsageSnapshot? { state.latestSnapshot(.claude, .weekly) }
 
-    /// Run-out info on its OWN line so the outlook never wraps mid-phrase:
-    /// "runs out Wed 01:01 · 1d 5h early". Indented to align under the text.
+    /// Keep the estimated run-out and its distance from the reset together.
     @ViewBuilder
     private func runOutLine(_ out: Date, reset: Date?) -> some View {
         let early = (reset.map { $0 > out ? " · \(TimeFormatting.countdown($0.timeIntervalSince(out))) early" : "" }) ?? ""
-        Text("runs out \(TimeFormatting.clockWithDay(out))\(early)")
-            .font(.system(size: 10, weight: .medium))
+        Text("Runs out \(TimeFormatting.clockWithDay(out))\(early)")
+            .font(.system(size: 10.5, weight: .medium))
             .foregroundStyle(Theme.risky)
-            .padding(.leading, 17)
             .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -112,6 +111,10 @@ struct ProviderSummaryCard: View {
 
     private var header: some View {
         HStack(alignment: .top, spacing: 8) {
+            if let displayProvider {
+                ProviderCardMark(provider: displayProvider)
+                    .padding(.top, 1)
+            }
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 6) {
                     Text(provider.displayName)
@@ -127,15 +130,8 @@ struct ProviderSummaryCard: View {
                     }
                 }
                 if let fresh = state.freshnessLabel(provider) {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(fresh == "live" ? Theme.safe : Theme.textTertiary)
-                            .frame(width: 5, height: 5)
-                        Text(fresh == provider.readModeShort ? fresh : "\(fresh) · \(provider.readModeShort)")
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(Theme.textTertiary)
-                    }
-                    .help(provider.readModeNote)
+                    ProviderReadingLabel(freshness: fresh, source: provider.readModeShort)
+                        .help(provider.readModeNote)
                 }
             }
             Spacer()
@@ -180,88 +176,47 @@ struct ProviderSummaryCard: View {
             UsageBar(
                 used: state.meterValue(forecast.currentUsedPercent),
                 projected: forecast.projectedUsedAtReset.map { state.meterValue($0) },
-                color: Theme.color(for: forecast.status)
+                color: displayProvider.map(Theme.quotaTint(for:)) ?? Theme.neutral
             )
         }
     }
 
-    /// 5h "where is this window heading" line. Shown when the window is at-risk
-    /// (so a "Limit likely" pill always has an explanation) OR when actively
-    /// burning enough to move the projection. Hidden only for a calm, idle safe
-    /// window where "~100% left at reset" would be noise.
+    /// A calm short window can omit its projection when the quota barely moves.
     @ViewBuilder
     private var fiveHourOutlook: some View {
-        if let five, five.status != .limited, five.status != .noData, five.currentUsedPercent < 100, let projected = five.projectedUsedAtReset {
-            let atRisk = five.status != .safe && five.status != .noData
+        if let five, five.status != .limited, five.status != .noData,
+           five.currentUsedPercent < 100, let projected = five.projectedUsedAtReset {
             let movingFast = (five.burnRatePercentPerHour ?? 0) > 0.5
                 && abs(projected - five.currentUsedPercent) >= 3
-            if atRisk || movingFast || five.usesRecentDailyPace {
-            let safe = five.status == .safe
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Image(systemName: safe ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                        .font(.system(size: 10))
-                        .foregroundStyle(Theme.color(for: five.status))
-                    Text("\(safe ? "On track: " : "")approx \(state.meter(projected, allowNegative: true)) \(state.meterNoun) at reset")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(safe ? Theme.textSecondary : Theme.color(for: five.status))
-                        .fixedSize()
-                    Spacer()
-                }
-                dailyPaceContext(five)
-                if let out = five.runOutAt { runOutLine(out, reset: five.resetAt) }
-            }
-            .padding(.leading, 2)
+            if five.status != .safe || movingFast || five.usesRecentDailyPace {
+                outlook(five, projected: projected)
             }
         }
     }
 
-    @ViewBuilder
-    private func dailyPaceContext(_ forecast: ForecastResult) -> some View {
-        if forecast.usesRecentDailyPace, let usual = forecast.usualProjectedUsedAtReset {
-            Text("If recent daily pace continues")
-                .font(.system(size: 10)).foregroundStyle(Theme.textSecondary)
-            Text("\(forecast.baselineLabel): approx \(state.meter(usual, allowNegative: true)) \(state.meterNoun) at reset")
-                .font(.system(size: 10)).foregroundStyle(Theme.textTertiary)
-        }
-    }
-
-    /// Answers "at this rate, will I stay within the weekly limit at reset?"
-    /// Uses the SAME basis-driven projection as the chart card so the two agree.
     @ViewBuilder
     private var weeklyOutlook: some View {
-        if let long, long.status != .limited, long.status != .noData, let projected = long.projectedUsedAtReset {
-            let safe = long.status == .safe
-            let smart = state.settings.forecastBasis == .smart
-            let usageAheadOfUsual = smart
-                && state.calibrated[provider]?.quotaEvidenceStart != nil
-                && (state.calibrated[provider]?.usageAheadOfUsual ?? false)
-            // Show the projected reserve at reset, negative if over budget (e.g.
-            // "-8% left at reset") so easing off visibly climbs back toward 0.
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Image(systemName: safe ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                        .font(.system(size: 10))
-                        .foregroundStyle(Theme.color(for: long.status))
-                    Text("\(safe ? "On track: " : "")approx \(state.meter(projected, allowNegative: true)) \(state.meterNoun) at reset")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(safe ? Theme.textSecondary : Theme.risky)
-                    // Keep the actionable note when this week's observed quota use
-                    // is ahead of the usual profile.
-                    if usageAheadOfUsual {
-                        HStack(spacing: 2) {
-                            Image(systemName: "arrow.up.right").font(.system(size: 8.5, weight: .bold))
-                            Text("· usage ahead of usual")
-                        }
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Theme.watch)
-                    }
-                    Spacer()
-                }
-                dailyPaceContext(long)
-                if let out = long.runOutAt { runOutLine(out, reset: long.resetAt) }   // only if the 7d itself crosses
-            }
-            .padding(.leading, 2)
+        if let long, long.status != .limited, long.status != .noData,
+           let projected = long.projectedUsedAtReset {
+            let calibration = state.calibrated[provider]
+            let aheadOfUsual = state.settings.forecastBasis == .smart
+                && calibration?.quotaEvidenceStart != nil && calibration?.usageAheadOfUsual == true
+            outlook(long, projected: projected)
+                .help(aheadOfUsual ? "Usage is ahead of your usual pace" : "")
         }
+    }
+
+    private func outlook(_ forecast: ForecastResult, projected: Double) -> some View {
+        Group {
+            if let out = forecast.runOutAt {
+                runOutLine(out, reset: forecast.resetAt)
+            } else {
+                Text(projected > 100 ? "Limit likely before reset" : "Approx. \(state.meter(projected)) \(state.meterNoun) at reset")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(forecast.status == .safe ? Theme.textSecondary : Theme.color(for: forecast.status))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.leading, 2)
     }
 }

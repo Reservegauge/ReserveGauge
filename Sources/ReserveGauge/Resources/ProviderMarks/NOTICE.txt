@@ -1,0 +1,4 @@
+These provider marks are the shapes used in ReserveGauge for Windows
+(windows/ReserveGauge.Windows/Logos.cs, d6100e4), exported as monochrome
+PDFs for the macOS menu bar. The marks identify the associated providers
+and remain the trademarks of their respective owners.

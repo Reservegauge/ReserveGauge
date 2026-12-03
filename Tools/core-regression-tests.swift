@@ -492,6 +492,15 @@ enum CoreRegressionTests {
         changedProvider.provider = .copilot
         check("different providers never share an advice identity", changedProvider.id != recommendations[0].id)
 
+        let repeated = RecommendationEngine.recommendations(for: [
+            .init(provider: .codex, fiveHour: imminent, longWindow: watch, pace: nil, snapshot: nil),
+            .init(provider: .claude, fiveHour: nil, longWindow: watch, pace: nil, snapshot: nil)
+        ])
+        let grouped = RecommendationEngine.dashboardGroups(for: repeated)
+        check("equal Watch actions from two providers become one dashboard row",
+              grouped.filter { $0.recommendation.status == .watch }.map(\.providers) == [[.codex, .claude]])
+        check("combining Watch actions does not combine or displace imminent advice",
+              grouped.first?.recommendation.status == .limitLikely && grouped.first?.providers == [.codex])
         print("\n\(checks - failures)/\(checks) core regression checks passed.")
         exit(failures == 0 ? 0 : 1)
     }

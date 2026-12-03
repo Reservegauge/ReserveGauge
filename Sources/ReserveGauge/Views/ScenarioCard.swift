@@ -1,87 +1,140 @@
 import SwiftUI
 
-/// Horizontal scrolling row of scenario "what if" cards for the focused provider.
+/// Scenario comparisons for the focused provider.
 struct ScenarioCard: View {
     @EnvironmentObject var state: AppState
 
     var body: some View {
-        if let focus = state.dashboardForecastFocus {
-            scenarioRow(state.scenarios(focus.provider, window: focus.window), window: focus.window)
+        if let focus = state.dashboardForecastFocus, let forecast = state.forecast(focus.provider, focus.window) {
+            scenarioGrid(state.scenarios(focus.provider, window: focus.window), forecast: forecast)
         }
     }
 
     @ViewBuilder
-    private func scenarioRow(_ scenarios: [ScenarioResult], window: WindowKind) -> some View {
+    private func scenarioGrid(_ scenarios: [ScenarioResult], forecast: ForecastResult) -> some View {
         if !scenarios.isEmpty {
-            let scope = window == .sevenDay || window == .weekly || window == .monthly ? "this week" : window.displayName
+            let scope = switch forecast.windowKind {
+            case .sevenDay, .weekly: "this week"
+            case .monthly: "this month"
+            default: forecast.windowKind.displayName
+            }
             VStack(alignment: .leading, spacing: 6) {
-                Text("What-ifs · \(scope)")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Theme.textSecondary)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(scenarios) { scenario in
-                            ScenarioTile(scenario: scenario)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("What-ifs · \(scope)")
+                        .font(.system(size: 11, weight: .semibold))
+                    Spacer(minLength: 4)
+                    if let reset = forecast.resetAt {
+                        if let out = forecast.runOutAt, out < reset {
+                            Text("Current pace: \(TimeFormatting.countdown(reset.timeIntervalSince(out))) early")
+                                .font(.monoNumber(10.5, weight: .medium))
+                        } else if forecast.runOutAt == nil, let projected = forecast.projectedUsedAtReset, projected < 100 {
+                            Text("Current pace reaches reset")
+                                .font(.system(size: 10.5))
                         }
+                    }
+                }
+                .foregroundStyle(Theme.textSecondary)
+                .accessibilityElement(children: .combine)
+                LazyVGrid(columns: [
+                    GridItem(.flexible(), spacing: 8),
+                    GridItem(.flexible()),
+                ], alignment: .leading, spacing: 8) {
+                    ForEach(scenarios) { scenario in
+                        ScenarioTile(scenario: scenario, forecast: forecast)
                     }
                 }
             }
         }
     }
-
 }
 
-/// One scenario, shared by the live row and isolated native render checks.
-struct ScenarioTile: View {
+/// One comparison with a primary outcome and its estimate source.
+private struct ScenarioTile: View {
     @EnvironmentObject var state: AppState
     let scenario: ScenarioResult
+    let forecast: ForecastResult
+
+    private var title: String {
+        guard let tier = scenario.effortTier else { return scenario.title }
+        return tier == "xhigh" ? "Extra-high effort" : "\(tier.capitalized) effort"
+    }
 
     var body: some View {
-        let s = scenario
-        VStack(alignment: .leading, spacing: 5) {
-            Text(s.title)
-                .font(.system(size: 10.5, weight: .semibold))
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Theme.textPrimary)
-                .lineLimit(1)
-            Text(s.evidenceLabel)
-                .font(.system(size: 9))
-                .foregroundStyle(Theme.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if let proj = s.projectedUsedAtReset {
-                let over = proj > 100
-                HStack(alignment: .firstTextBaseline, spacing: 3) {
-                    // Negative when it blows the budget (e.g. "-15% left") so you
-                    // can see how badly each setting would overshoot.
-                    Text(state.meter(proj, allowNegative: true))
-                        .font(.monoNumber(18, weight: .semibold))
-                        .foregroundStyle(over ? Theme.risky : Theme.textPrimary)
-                    Text(state.meterNoun)
-                        .font(.system(size: 9))
-                        .foregroundStyle(Theme.textTertiary)
-                }
-            }
-            if let out = s.runOutAt {
-                // This setting runs you out before reset — say when.
-                Text("runs out approx \(TimeFormatting.clockWithDay(out))")
-                    .font(.system(size: 9.5, weight: .semibold))
+            if let time = runOutTiming {
+                Text(time)
+                    .font(.monoNumber(13, weight: .semibold))
                     .foregroundStyle(Theme.risky)
-            } else if let saving = s.estimatedSavingPercent, saving > 0.5 {
-                Text("saves approx \(NumberFormatting.percent(saving))")
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(Theme.safe)
-            } else if let cost = s.estimatedSavingPercent, cost < -0.5 {
-                Text("costs approx \(NumberFormatting.percent(-cost)) more")
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(Theme.watch)
             } else {
-                Text("at reset (est.)")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(Theme.textTertiary)
+                outcomeLabel
+                let detail = comparisonDetail
+                if !detail.isEmpty { supportingText(detail) }
             }
+            supportingText(scenario.evidenceLabel)
         }
         .padding(10)
-        .frame(width: 132, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .glassSurface(cornerRadius: 10)
-        .help(s.assumptions.joined(separator: "\n"))
+        .accessibilityElement(children: .combine)
+    }
+
+    private var outcomeLabel: some View {
+        let label: String
+        let color: Color
+        switch scenario.limitOutcome {
+        case .withinLimit:
+            label = "Within limit"
+            color = Theme.safe
+        case .atLimitAtReset:
+            label = "At limit at reset"
+            color = Theme.watch
+        case .runsOutBeforeReset:
+            label = "Runs out before reset"
+            color = Theme.risky
+        case .overLimitByReset:
+            label = "Over limit by reset"
+            color = Theme.risky
+        case .unknown:
+            label = "Outcome unavailable"
+            color = Theme.textSecondary
+        }
+        return Text(label)
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(color)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var runOutTiming: String? {
+        guard let out = scenario.runOutAt else { return nil }
+        if let reset = forecast.resetAt, out < reset {
+            return "\(TimeFormatting.countdown(reset.timeIntervalSince(out))) early"
+        }
+        return "Est. \(TimeFormatting.clockWithDay(out))"
+    }
+
+    private var comparisonDetail: String {
+        if case .quotaChange(let change) = scenario.comparison(to: forecast) {
+            let points = abs(change).formatted(.number.precision(.fractionLength(0...1)))
+            let description = state.settings.showRemaining
+                ? (change > 0 ? "more left" : "less left")
+                : (change > 0 ? "less used" : "more used")
+            return [estimatedOutcome, "\(points) pts \(description)"].compactMap { $0 }.joined(separator: " · ")
+        }
+        return estimatedOutcome ?? ""
+    }
+
+    private var estimatedOutcome: String? {
+        guard let projected = scenario.projectedUsedAtReset, projected <= 100 else { return nil }
+        return "\(state.meter(projected)) \(state.meterNoun) at reset"
+    }
+
+    private func supportingText(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 9))
+            .foregroundStyle(Theme.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }

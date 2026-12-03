@@ -4,71 +4,56 @@ import SwiftUI
 struct ForecastCard: View {
     @EnvironmentObject var state: AppState
 
-    var body: some View {
-        if let focus = state.dashboardForecastFocus {
-            ForecastCardContent(provider: focus.provider, window: focus.window)
-        }
-    }
-}
-
-private struct ForecastCardContent: View {
-    @EnvironmentObject var state: AppState
-    @Namespace private var provNS
-
-    let provider: Provider
-    let window: WindowKind
-    private var forecast: ForecastResult? { state.forecast(provider, window) }
-    private var series: [UsageSnapshot] { state.series(provider, window) }
-    private var pace: PaceResult? {
-        state.longForecast(provider)?.id == forecast?.id || window == .monthly ? state.paces[provider] : nil
-    }
-    private var isLongWindow: Bool { window == .sevenDay || window == .weekly || window == .monthly }
-
-    private var tabProviders: [Provider] { state.dashboardForecastProviders }
+    @Namespace private var providerSelection
 
     var body: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 10) {
-                if tabProviders.count > 1 { providerTabs }
-                headerRow
-                summaryLines
-                if let forecast, !forecast.isInactiveWindow {
-                    RangeChartView(series: series, forecast: forecast, pace: pace, showIdealPace: isLongWindow, showRemaining: state.settings.showRemaining)
-                        .equatable()
-                }
-                if forecast != nil {
-                    ForecastControlView()
-                    Text(state.settings.forecastBasis.detail)
-                        .font(.system(size: 10))
-                        .foregroundStyle(Theme.textTertiary)
-                        .lineLimit(2)
-                        .frame(height: 26, alignment: .top)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                if provider == .claude, ClaudeOAuthUsage.isPooledAccount {
-                    Text(ClaudeOAuthUsage.forecastsReliable
-                         ? "Team plan: forecasting your personal Code allocation\(ClaudeOAuthUsage.personalTierLabel.map { " (\($0))" } ?? ""). A shared org pool, if any, isn't visible to the app."
-                         : "Team plan: estimates unavailable — Anthropic doesn't expose your individual usage on this seat.")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(Theme.textTertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+        let providers = state.settings.dashboardProviders
+        let focus = state.dashboardForecastFocus
+        let antigravity = state.showsAntigravityDetails
+        if focus != nil || antigravity {
+            Card {
+                VStack(alignment: .leading, spacing: 10) {
+                    if providers.count > 1 {
+                        let selection = antigravity ? .antigravity
+                            : focus.flatMap { DisplayProvider(rawValue: $0.provider.rawValue) }
+                        providerTabs(providers, selection: selection)
+                    }
+                    if antigravity {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text("Forecast unavailable")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Theme.textPrimary)
+                                Spacer()
+                                ProviderReadingLabel(freshness: state.antigravityFreshnessLabel(), source: "CLI")
+                            }
+                            Text("See current quota and reset times above.")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                    } else if let focus {
+                        ForecastCardContent(provider: focus.provider, window: focus.window)
+                    }
                 }
             }
         }
     }
 
     /// Segmented switch using the same dashboard visibility as the chart and focus menu.
-    private var providerTabs: some View {
+    private func providerTabs(_ providers: [DisplayProvider], selection: DisplayProvider?) -> some View {
         HStack(spacing: 2) {
-            ForEach(tabProviders, id: \.self) { p in
-                let selected = provider == p
+            ForEach(providers) { p in
+                let selected = selection == p
                 Button {
                     withAnimation(.spring(response: 0.22, dampingFraction: 0.8)) {
-                        state.setFocusedProvider(p)
+                        if p == .antigravity {
+                            state.selectAntigravityTab()
+                        } else if let provider = p.forecastProvider {
+                            state.setFocusedProvider(provider)
+                        }
                     }
                 } label: {
-                    Text(p.displayName)
+                    Text(p == .antigravity ? "Antigravity" : p.name)
                         .font(.system(size: 11, weight: .semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 5)
@@ -76,7 +61,7 @@ private struct ForecastCardContent: View {
                         .background {
                             if selected {
                                 GlassSelectionPill()
-                                    .matchedGeometryEffect(id: "provtab", in: provNS)
+                                    .matchedGeometryEffect(id: "provtab", in: providerSelection)
                             }
                         }
                         .contentShape(Rectangle())
@@ -87,6 +72,42 @@ private struct ForecastCardContent: View {
         }
         .padding(3)
         .glassSurface(cornerRadius: 11)
+    }
+}
+
+private struct ForecastCardContent: View {
+    @EnvironmentObject var state: AppState
+
+    let provider: Provider
+    let window: WindowKind
+    private var forecast: ForecastResult? { state.forecast(provider, window) }
+    private var series: [UsageSnapshot] { state.series(provider, window) }
+    private var pace: PaceResult? {
+        state.longForecast(provider)?.id == forecast?.id || window == .monthly ? state.paces[provider] : nil
+    }
+    private var isLongWindow: Bool { window == .sevenDay || window == .weekly || window == .monthly }
+
+    var body: some View {
+        Group {
+            headerRow
+            summaryLines
+            if let forecast, !forecast.isInactiveWindow {
+                RangeChartView(series: series, forecast: forecast, pace: pace, showIdealPace: isLongWindow, showRemaining: state.settings.showRemaining)
+                    .equatable()
+            }
+            if forecast != nil {
+                ForecastControlView()
+            }
+            if provider == .claude, ClaudeOAuthUsage.isPooledAccount {
+                Text(ClaudeOAuthUsage.forecastsReliable
+                     ? "Team plan: forecasting your personal Code allocation\(ClaudeOAuthUsage.personalTierLabel.map { " (\($0))" } ?? ""). A shared org pool, if any, isn't visible to the app."
+                     : "Team plan: estimates unavailable — Anthropic doesn't expose your individual usage on this seat.")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(Theme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
     }
 
     private var headerRow: some View {
@@ -130,91 +151,107 @@ private struct ForecastCardContent: View {
         .fixedSize()
     }
 
-    /// "approx 22:36 (in 3h 15m) · 1h 26m early" — run-out clock, countdown, and
-    /// how far before the reset it lands.
-    private func runOutDetail(_ out: Date, reset: Date?) -> String {
-        var s = "approx \(TimeFormatting.clockWithDay(out)) (in \(TimeFormatting.countdown(out.timeIntervalSinceNow)))"
-        if let reset, reset > out {
-            s += " · \(TimeFormatting.countdown(reset.timeIntervalSince(out))) early"
+    @ViewBuilder
+    private var summaryLines: some View {
+        if let forecast {
+            VStack(alignment: .leading, spacing: 5) {
+                if forecast.isInactiveWindow {
+                    fact("No active window")
+                } else {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        headline(forecast)
+                        Spacer(minLength: 6)
+                        forecast.status.pill
+                    }
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 12) { summaryFacts(forecast) }
+                        VStack(alignment: .leading, spacing: 2) { summaryFacts(forecast) }
+                    }
+                    forecastContext(forecast)
+                }
+            }
+        } else {
+            fact(state.quotaUnavailableReasons[provider] ?? "Waiting for quota readings.")
         }
-        return s
     }
 
     @ViewBuilder
-    private var summaryLines: some View {
-        if let f = forecast {
-            VStack(alignment: .leading, spacing: 3) {
-                summaryRow("Current", f.isInactiveWindow ? "No active window" : "\(state.meter(f.currentUsedPercent)) \(state.meterNoun)", Theme.textPrimary)
-                if let proj = f.projectedUsedAtReset, f.projectedCurve != nil || f.burnRatePercentPerHour != nil {
-                    summaryRow(f.usesRecentDailyPace ? "Recent daily pace" : (f.baselineEvidenceStart != nil ? "Recent usage" : "At \(f.basis.shortLabel) pace"),
-                               "approx \(state.meter(proj, allowNegative: true)) \(state.meterNoun) at reset",
-                               proj > 100 ? Theme.risky : Theme.textSecondary)
+    private func headline(_ forecast: ForecastResult) -> some View {
+        if let out = forecast.runOutAt {
+            let early = forecast.resetAt.flatMap { $0 > out ? TimeFormatting.countdown($0.timeIntervalSince(out)) : nil }
+            VStack(alignment: .leading, spacing: 2) {
+                headlineValue(TimeFormatting.clockWithDay(out), color: Theme.risky)
+                fact(early.map { "Estimated run-out · \($0) before reset" } ?? "Estimated run-out")
+            }
+        } else if let projected = forecast.projectedUsedAtReset,
+                  forecast.projectedCurve != nil || forecast.burnRatePercentPerHour != nil {
+            if projected > 100 {
+                headlineValue("Limit likely before reset", color: Theme.risky)
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    headlineValue("\(state.meter(projected)) \(state.meterNoun) at reset",
+                                  color: forecast.status == .safe ? Theme.textPrimary : Theme.color(for: forecast.status))
+                    fact("Estimated")
                 }
-                if f.usesRecentDailyPace, let usual = f.usualProjectedUsedAtReset {
-                    summaryRow(f.baselineLabel, "approx \(state.meter(usual, allowNegative: true)) \(state.meterNoun) at reset", Theme.textTertiary)
-                }
-                if let evidence = f.baselineEvidenceLabel {
-                    HStack(alignment: .firstTextBaseline) {
-                        summaryLabel("").accessibilityHidden(true)
-                        Text(evidence)
-                            .font(.system(size: 10))
-                            .foregroundStyle(Theme.textTertiary)
-                        Spacer()
-                    }
-                }
-                if f.projectedCurve != nil || f.burnRatePercentPerHour != nil {
-                    let label = state.settings.showRemaining ? "Runs out" : "Time to limit"
-                    if let out = f.runOutAt {
-                        // Absolute clock + countdown, plus how far before reset it lands.
-                        summaryRow(label, runOutDetail(out, reset: f.resetAt), Theme.risky)
-                    } else {
-                        summaryRow(label, "not before reset", Theme.textSecondary)
-                    }
-                }
-                if let pace, isLongWindow {
-                    summaryRow("Cycle pace", pace.verdict.rawValue, Theme.color(for: pace.verdict))
-                }
-                if let resets = TimeFormatting.resetPhrase(f.resetAt) {
-                    let countdown = f.timeUntilReset.map { " (\(TimeFormatting.countdown($0)))" } ?? ""
-                    summaryRow("Resets", resets.replacingOccurrences(of: "resets ", with: "") + countdown,
-                               Theme.textSecondary)
-                }
-                HStack {
-                    summaryLabel("Status")
-                    if f.isInactiveWindow {
-                        Text("Inactive").font(.system(size: 10)).foregroundStyle(Theme.textSecondary)
-                    } else {
-                        f.status.pill
-                    }
-                    Spacer()
-                    Text("Input confidence: " + f.confidence.label)
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(Theme.textTertiary)
-                        .help("Confidence in the available input data. This does not measure forecast accuracy.")
-                }
-                .padding(.top, 1)
             }
         } else {
-            Text(state.quotaUnavailableReasons[provider] ?? "Waiting for quota readings.")
-                .font(.system(size: 11))
+            headlineValue("\(state.meter(forecast.currentUsedPercent)) \(state.meterNoun) now", color: Theme.textPrimary)
+        }
+    }
+
+    private func headlineValue(_ value: String, color: Color) -> some View {
+        Text(value)
+            .font(.monoNumber(19, weight: .semibold))
+            .foregroundStyle(color)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder
+    private func summaryFacts(_ forecast: ForecastResult) -> some View {
+        if forecast.runOutAt != nil || (forecast.projectedUsedAtReset != nil
+                                        && (forecast.projectedCurve != nil || forecast.burnRatePercentPerHour != nil)) {
+            fact("\(state.meter(forecast.currentUsedPercent)) \(state.meterNoun) now")
+        }
+        if let reset = forecast.resetAt {
+            fact("Resets \(TimeFormatting.clockWithDay(reset))")
+                .help(TimeFormatting.relativeCountdown(forecast.timeUntilReset))
+        }
+    }
+
+    private func fact(_ text: String) -> some View {
+        Text(text)
+            .font(.monoNumber(10.5, weight: .medium))
+            .foregroundStyle(Theme.textSecondary)
+    }
+
+    private func forecastContext(_ forecast: ForecastResult) -> some View {
+        let confidence = "Input confidence: " + forecast.confidence.label
+        let evidence = forecast.usesRecentDailyPace ? "Based on recent daily pace" : forecast.baselineEvidenceLabel
+        let detail = [evidence, "Confidence in the available data. This does not measure forecast accuracy."]
+            .compactMap { $0 }
+            .joined(separator: "\n")
+        return HStack(spacing: 8) {
+            Text(confidence)
                 .foregroundStyle(Theme.textSecondary)
+                .help(detail)
+                .accessibilityHint(detail)
+            Spacer(minLength: 8)
+            if let pace, isLongWindow, let comparison = evenPaceLabel(pace.verdict) {
+                Text(comparison)
+                    .foregroundStyle(Theme.textSecondary)
+                    .help("Compares current usage with an even spread through the quota window.")
+            }
         }
+        .font(.system(size: 9.5))
+        .padding(.top, 1)
     }
 
-    private func summaryRow(_ label: String, _ value: String, _ color: Color) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            summaryLabel(label)
-            Text(value)
-                .font(.monoNumber(11.5, weight: .medium))
-                .foregroundStyle(color)
-            Spacer()
+    private func evenPaceLabel(_ verdict: PaceResult.Verdict) -> String? {
+        switch verdict {
+        case .underPace: return "Below even pace"
+        case .onPace: return "At even pace"
+        case .overPace: return "Above even pace"
+        case .noData: return nil
         }
-    }
-
-    private func summaryLabel(_ label: String) -> some View {
-        Text(label)
-            .font(.system(size: 11))
-            .foregroundStyle(Theme.textTertiary)
-            .frame(width: 96, alignment: .leading)
     }
 }

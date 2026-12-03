@@ -18,7 +18,7 @@ final class AppState: ObservableObject {
                     refreshAntigravityUsage(force: true)
                 } else {
                     antigravityTask?.cancel()
-                    antigravityUsage = .loading
+                    antigravityReading = AntigravityReading()
                     antigravityCheckedAt = nil
                 }
             }
@@ -29,7 +29,18 @@ final class AppState: ObservableObject {
         }
     }
 
-    @Published private(set) var antigravityUsage: AntigravityUsage = .loading
+    private struct AntigravityReading: Equatable {
+        var usage: AntigravityUsage = .loading
+        var fetchedAt: Date?
+    }
+
+    @Published private var antigravityReading = AntigravityReading()
+    var antigravityUsage: AntigravityUsage { antigravityReading.usage }
+    var antigravityDashboardUsage: AntigravityUsage {
+        antigravityUsage.forDashboard(showPartnerModels: settings.showAntigravityPartnerModels)
+    }
+
+    @Published private var antigravityTabSelected = false
     private let antigravityReader: (@Sendable () -> AntigravityUsage)?
     private var antigravityTask: Task<Void, Never>?
     private var antigravityCheckedAt: Date?
@@ -483,8 +494,14 @@ final class AppState: ObservableObject {
             self.antigravityTask = nil
             if Task.isCancelled {
                 self.refreshAntigravityUsage(force: true)
-            } else if self.antigravityUsage != usage {
-                self.antigravityUsage = usage
+            } else {
+                let reading: AntigravityReading
+                if case .current = usage {
+                    reading = AntigravityReading(usage: usage, fetchedAt: Date())
+                } else {
+                    reading = AntigravityReading(usage: usage)
+                }
+                if self.antigravityReading != reading { self.antigravityReading = reading }
             }
         }
     }
@@ -980,10 +997,20 @@ final class AppState: ObservableObject {
         settings.dashboardProviders.compactMap(\.forecastProvider)
     }
 
+    var showsAntigravityDetails: Bool {
+        settings.dashboardProviders.contains(.antigravity)
+            && (antigravityTabSelected || dashboardForecastProviders.isEmpty)
+    }
+
+    func selectAntigravityTab() {
+        guard settings.dashboardProviders.contains(.antigravity) else { return }
+        antigravityTabSelected = true
+    }
+
     /// Resolve the visible focus without overwriting a manual choice hidden by Display settings.
     var dashboardForecastFocus: (provider: Provider, window: WindowKind)? {
         let providers = dashboardForecastProviders
-        guard let first = providers.first else { return nil }
+        guard !showsAntigravityDetails, let first = providers.first else { return nil }
         let series = availableSeries
         let chosen = settings.focusedProvider
         if !providers.contains(chosen), settings.focusAuto, let urgent = mostUrgentSeries() {
@@ -1065,6 +1092,7 @@ final class AppState: ObservableObject {
     /// Switch the dashboard's focused provider and use its actual quota window.
     func setFocusedProvider(_ p: Provider) {
         guard dashboardForecastProviders.contains(p) else { return }
+        antigravityTabSelected = false
         var updated = settings
         updated.focusAuto = false
         updated.focusedProvider = p
@@ -1247,6 +1275,11 @@ final class AppState: ObservableObject {
         usageHistory.recentSeries(provider, days: 7).contains { $0.tokens > 0 }
     }
 
+    /// Only visible providers with actual local token history supply charts.
+    var dashboardHistoryProviders: [Provider] {
+        dashboardForecastProviders.filter { hasUsageHistory($0) }
+    }
+
     /// Week-over-week trend: this rolling week's tokens, % change vs the prior
     /// week (nil if no prior data), and up to 4 weekly buckets for a sparkline.
     func weekTrend(_ provider: Provider) -> (thisWeek: Int, deltaPct: Double?, weeks: [Int]) {
@@ -1276,18 +1309,18 @@ final class AppState: ObservableObject {
         return NumberFormatting.money(usd, gbp: settings.currencyGBP)
     }
 
-    /// Estimated spend so far today, across all enabled providers.
+    /// Estimated spend so far today, across dashboard providers.
     var spendTodayTotal: String {
         if settings.demoMode { return NumberFormatting.money(4, gbp: settings.currencyGBP) }
-        let usd = sortedEnabledProviders.reduce(0.0) { $0 + usageHistory.costTodayUSD($1) }
+        let usd = dashboardForecastProviders.reduce(0.0) { $0 + usageHistory.costTodayUSD($1) }
         return NumberFormatting.money(usd, gbp: settings.currencyGBP)
     }
 
-    /// Estimated spend over the last 30 days, across all enabled providers.
+    /// Estimated spend over the last 30 days, across dashboard providers.
     var spendLast30DaysTotal: String {
         if settings.demoMode { return NumberFormatting.money(146, gbp: settings.currencyGBP) }
         let cutoff = Date().addingTimeInterval(-30 * 86_400)
-        let usd = sortedEnabledProviders.reduce(0.0) { $0 + usageHistory.costUSD($1, since: cutoff) }
+        let usd = dashboardForecastProviders.reduce(0.0) { $0 + usageHistory.costUSD($1, since: cutoff) }
         return NumberFormatting.money(usd, gbp: settings.currencyGBP)
     }
 
@@ -1296,6 +1329,18 @@ final class AppState: ObservableObject {
         [WindowKind.fiveHour, .sevenDay, .weekly, .monthly]
             .compactMap { latestSnapshot(provider, $0)?.timestamp }
             .max()
+    }
+
+    func antigravityFreshnessLabel(at now: Date = Date()) -> String {
+        switch antigravityDashboardUsage {
+        case .loading: return "checking"
+        case .unavailable: return "unavailable"
+        case .current(let groups):
+            guard groups.contains(where: { group in group.buckets.contains { $0.isCurrent(at: now) } }),
+                  let fetchedAt = antigravityReading.fetchedAt else { return "awaiting refresh" }
+            let age = now.timeIntervalSince(fetchedAt)
+            return age < 360 ? "live" : "as of \(TimeFormatting.countdown(age)) ago"
+        }
     }
 
     /// Freshness label: "demo", "live", or "as of 12m ago".
@@ -1336,9 +1381,9 @@ final class AppState: ObservableObject {
         return "synced \(TimeFormatting.countdown(age)) ago"
     }
 
-    /// Busiest local-hour window across providers, formatted "14:00–18:00".
+    /// Busiest local-hour window across visible dashboard providers, formatted "14:00–18:00".
     var peakUsageWindowLabel: String? {
-        guard let w = usageHistory.peakWindow(providers: settings.enabledProviders) else { return nil }
+        guard let w = usageHistory.peakWindow(providers: Set(dashboardForecastProviders)) else { return nil }
         return String(format: "%02d:00–%02d:00", w.start, w.end % 24)
     }
 

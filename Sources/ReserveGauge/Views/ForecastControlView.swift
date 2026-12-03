@@ -44,6 +44,7 @@ struct ForecastControlView: View {
         }
         .buttonStyle(PressableButtonStyle())
         .help(basis.detail)
+        .accessibilityHint(basis.detail)
         .onHover { inside in
             withAnimation(.easeOut(duration: 0.1)) {
                 if inside { hovered = basis } else if hovered == basis { hovered = nil }

@@ -154,9 +154,9 @@ enum ForecastStatus: String, Codable, Hashable {
     var pillLabel: String {
         switch self {
         case .noData: return "No data"
-        case .safe: return "Safe"
+        case .safe: return "On track"
         case .watch: return "Watch"
-        case .risky: return "Risky"
+        case .risky: return "At risk"
         case .limitLikely: return "Limit likely"
         case .limited: return "Limited"
         case .unknown: return "Unknown"

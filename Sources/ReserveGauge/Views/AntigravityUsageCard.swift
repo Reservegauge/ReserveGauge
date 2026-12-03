@@ -3,15 +3,26 @@ import SwiftUI
 struct AntigravityUsageCard: View {
     let usage: AntigravityUsage
     let showRemaining: Bool
+    var freshness: String? = nil
 
     var body: some View {
         let now = Date()
         Card {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Google Antigravity")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .accessibilityAddTraits(.isHeader)
+                HStack(alignment: .top, spacing: 8) {
+                    ProviderCardMark(provider: .antigravity)
+                        .padding(.top, 1)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(DisplayProvider.antigravity.name)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .accessibilityAddTraits(.isHeader)
+                        if let freshness {
+                            ProviderReadingLabel(freshness: freshness, source: "CLI")
+                                .help("Account quota read by the Antigravity CLI.")
+                        }
+                    }
+                }
                 switch usage {
                 case .loading:
                     status("Checking quota…")
@@ -96,7 +107,7 @@ struct AntigravityUsageCard: View {
                 }
             }
             if active {
-                UsageBar(used: value * 100, color: limited ? Theme.limited : Theme.accent, roundedFill: true)
+                UsageBar(used: value * 100, color: Theme.quotaTint(for: .antigravity), roundedFill: true)
                     .accessibilityHidden(true)
             }
         }

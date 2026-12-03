@@ -62,7 +62,8 @@ enum ScenarioEngine {
                     ? ["Uses recent observed quota burn per hour for both effort levels, with the same account, model, speed and quota.",
                        "Assumes comparable work and that the baseline represents the current effort. Workload differences can affect the result."]
                     : [comparison.reason, "Default effort ratio: \(String(format: "%.2f", ratio))× future usage. Not measured from your history."] + assumptions(effortAssumed: effortAssumed),
-                evidenceLabel: label
+                evidenceLabel: label,
+                effortTier: tier
             )
         }
 

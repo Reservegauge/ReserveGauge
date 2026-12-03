@@ -44,6 +44,29 @@ enum RecommendationEngine {
         }.map(\.element)
     }
 
+    struct DashboardGroup: Identifiable {
+        let recommendation: Recommendation
+        var providers: [Provider]
+
+        var id: String { recommendation.id }
+    }
+
+    /// Preserve severity order while merging the same action across providers.
+    static func dashboardGroups(for recommendations: [Recommendation]) -> [DashboardGroup] {
+        var groups: [DashboardGroup] = []
+        for rec in recommendations {
+            if let action = rec.dashboardAction, let provider = rec.provider,
+               let index = groups.firstIndex(where: {
+                   $0.recommendation.status == rec.status && $0.recommendation.dashboardAction == action
+               }) {
+                if !groups[index].providers.contains(provider) { groups[index].providers.append(provider) }
+            } else {
+                groups.append(.init(recommendation: rec, providers: rec.provider.map { [$0] } ?? []))
+            }
+        }
+        return groups
+    }
+
     private static func perProvider(_ input: Input) -> [Recommendation] {
         var recs: [Recommendation] = []
         let name = input.provider.displayName
@@ -63,10 +86,12 @@ enum RecommendationEngine {
                     message: "\(name) is on track: about \(r) of your \(period) left at reset (est.)."))
             case .watch:
                 recs.append(.init(provider: input.provider, status: .watch,
-                    message: "\(name) \(period) is getting tight, ~\(r) left at reset. Ease off for routine work."))
+                    message: "\(name) \(period) is getting tight, ~\(r) left at reset. Ease off for routine work.",
+                    dashboardAction: "Use lower effort for routine work."))
             case .risky, .limitLikely:
                 recs.append(.init(provider: input.provider, status: .risky,
-                    message: "\(name) \(period) will run out before reset at this pace. Lower effort or slow down."))
+                    message: "\(name) \(period) will run out before reset at this pace. Lower effort or slow down.",
+                    dashboardAction: "Lower effort or slow down to reach reset."))
             case .limited, .noData, .unknown:
                 break
             }

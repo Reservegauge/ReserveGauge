@@ -97,7 +97,7 @@ struct SettingsView: View {
                     ForEach(settings.trackedDisplayProviders) { provider in
                         GridRow {
                             Text(provider.name).frame(maxWidth: .infinity, alignment: .leading)
-                            visibilityToggle("Show \(provider.name) card on the dashboard",
+                            visibilityToggle("Show \(provider.name) on the dashboard",
                                 item: provider, hidden: $state.settings.hiddenDashboardProviders)
                             visibilityToggle("Show \(provider.name) in the menu bar",
                                 item: provider, hidden: $state.settings.hiddenMenuBarProviders)
@@ -185,15 +185,20 @@ struct SettingsView: View {
         let mode = state.settings.menuBarDisplayMode
         let menuStatus = MenuBarTitleBuilder.status(state: state)
         let preview = MenuBarTitleBuilder.presentation(state: state)
-        let readings = mode == .providerMarks ? MenuBarTitleBuilder.quotaReadings(state: state) : []
+        let readings = mode.showsProviderMarks ? MenuBarTitleBuilder.quotaReadings(state: state) : []
         let spoken = MenuBarMarks.accessibilityLabel(readings, showRemaining: state.settings.showRemaining)
         let label = Text("Menu bar preview")
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(Theme.textSecondary)
+        let hasTitle = mode.showsProviderMarks ? !readings.isEmpty : !preview.title.isEmpty
         let chip = HStack(spacing: 4) {
-            Image(systemName: MenuBarTitleBuilder.symbol(for: menuStatus))
-            if mode == .providerMarks {
-                if !readings.isEmpty { MenuBarMarkTitle(readings: readings).colorScheme(.dark) }
+            if MenuBarTitleBuilder.showsIdleSymbol(status: menuStatus, hasTitle: hasTitle) {
+                Image(systemName: MenuBarTitleBuilder.symbol(for: menuStatus))
+            }
+            if mode.showsProviderMarks {
+                if !readings.isEmpty {
+                    MenuBarMarkTitle(readings: readings, stacked: mode == .stackedProviderMarks).colorScheme(.dark)
+                }
             } else if !preview.title.isEmpty {
                 Text(preview.title).font(.system(size: 12, weight: .medium).monospacedDigit())
             }
@@ -204,7 +209,7 @@ struct SettingsView: View {
 
         return VStack(alignment: .leading, spacing: 4) {
             Group {
-                if mode == .providerMarks {
+                if mode.showsProviderMarks {
                     VStack(alignment: .leading, spacing: 6) {
                         label
                         chip
@@ -218,17 +223,17 @@ struct SettingsView: View {
                 }
             }
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(mode == .providerMarks
+            .accessibilityLabel(mode.showsProviderMarks
                 ? (spoken.isEmpty ? "Menu bar preview, awaiting quota" : "Menu bar preview, \(spoken)")
                 : (mode.showsText ? "Menu bar preview, \(preview.title)" : "Menu bar preview, icon only"))
             .accessibilityAddTraits(.isStaticText)
 
-            if mode == .providerMarks, !readings.isEmpty {
+            if mode.showsProviderMarks, !readings.isEmpty {
                 Text(readings.map { $0.provider.name }.joined(separator: " · "))
                     .font(.system(size: 10))
                     .foregroundStyle(Theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
-            } else if mode != .providerMarks, let key = preview.providerKey {
+            } else if !mode.showsProviderMarks, let key = preview.providerKey {
                 Text(preview.title.hasPrefix("AI ") ? "AI = ReserveGauge · \(key)" : key)
                     .font(.system(size: 10))
                     .foregroundStyle(Theme.textSecondary)
@@ -250,7 +255,7 @@ struct SettingsView: View {
             .foregroundStyle(Theme.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
 
-        if [.minimal, .compact, .providerMarks, .auto].contains(mode) {
+        if mode.showsProviderMarks || [.minimal, .compact, .auto].contains(mode) {
             Picker("Menu bar window", selection: $state.settings.menuBarWindow) {
                 Text("5-hour").tag(WindowKind.fiveHour)
                 Text("Weekly").tag(WindowKind.sevenDay)
@@ -371,23 +376,12 @@ struct SettingsView: View {
                 set: { state.setActivityOrbEnabled($0) }
             ))
             if let error = state.activityHookError {
-                Text(error).font(.caption).foregroundStyle(.red)
+                Text(error).font(.caption).foregroundStyle(Theme.textTertiary)
             }
-            Text("The indicator spins while Claude or Codex is working. Turn on alerts to get a notification when a task finishes.")
+            Text("Colour rises through the Claude Code and Codex logos while they work. Turn on alerts for a notification when work finishes.")
                 .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
-
             if state.settings.activityOrbEnabled {
-                VStack(alignment: .leading, spacing: 4) {
-                    orbLegendRow(Color(red: 0x0a/255, green: 0x84/255, blue: 0xff/255),
-                                 "Left dot, blue — Claude Code is working")
-                    orbLegendRow(Color(red: 0xff/255, green: 0x9f/255, blue: 0x0a/255),
-                                 "Right dot, amber — Codex is working")
-                    Label("A tick briefly shows when work finishes.", systemImage: "checkmark")
-                        .font(.system(size: 10))
-                        .foregroundStyle(Theme.textSecondary)
-                }
-                .padding(.top, 2)
                 Text("Turning this on adds lightweight hooks to Claude Code and Codex so the app can tell when they start and finish. Turning it off removes them again.")
                     .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -403,18 +397,10 @@ struct SettingsView: View {
         }
     }
 
-    private func orbLegendRow(_ color: Color, _ text: String) -> some View {
-        HStack(spacing: 6) {
-            Circle().fill(color).frame(width: 7, height: 7)
-            Text(text).font(.system(size: 9.5)).foregroundStyle(Theme.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
     private var claudeSection: some View {
         section("Claude bridge") {
             HStack(spacing: 6) {
-                StatusPill(text: bridgeStateLabel, color: bridgeStateColor, filled: true)
+                StatusPill(text: bridgeStateLabel, color: bridgeStateColor)
                 Spacer()
             }
             HStack(spacing: 8) {
@@ -433,7 +419,7 @@ struct SettingsView: View {
         section("Codex") {
             HStack {
                 StatusPill(text: state.codexAvailable ? "Found in PATH" : "Not found",
-                           color: state.codexAvailable ? Theme.safe : Theme.neutral, filled: true)
+                           color: state.codexAvailable ? Theme.safe : Theme.neutral)
                 Spacer()
             }
             Text(state.codexAvailable

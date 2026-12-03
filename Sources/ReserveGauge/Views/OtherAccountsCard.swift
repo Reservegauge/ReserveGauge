@@ -5,13 +5,15 @@ struct OtherAccountsCard: View {
     @EnvironmentObject var state: AppState
 
     var body: some View {
-        if !state.otherAccounts.isEmpty {
+        let visible = Set(state.dashboardForecastProviders)
+        let accounts = state.otherAccounts.filter { visible.contains($0.provider) }
+        if !accounts.isEmpty {
             Card {
                 VStack(alignment: .leading, spacing: 9) {
                     Text("Remembered accounts")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Theme.textSecondary)
-                    ForEach(state.otherAccounts) { account in
+                    ForEach(accounts) { account in
                         accountRow(account)
                     }
                     Text("Last known readings only. Sign in to confirm current availability.")

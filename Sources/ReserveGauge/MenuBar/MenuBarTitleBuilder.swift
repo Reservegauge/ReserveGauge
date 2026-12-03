@@ -41,7 +41,7 @@ enum MenuBarTitleBuilder {
         switch mode {
         case .iconOnly:
             return ("", nil)
-        case .compact, .providerMarks, .minimal:
+        case .compact, .providerMarks, .stackedProviderMarks, .minimal:
             return numbers(state, entries, labelled: mode != .minimal)
         case .forecast:
             return (outlook(entries), nil)
@@ -148,6 +148,18 @@ enum MenuBarTitleBuilder {
             return "AI  \(TimeFormatting.countdown(ttl)) left"
         }
         return "AI  \(worst.status.pillLabel)"
+    }
+
+    static func workingProviderMarks(_ readings: [MenuBarQuotaReading], claude: ToolActivity,
+                                     codex: ToolActivity, enabled: Bool) -> Set<DisplayProvider> {
+        guard enabled else { return [] }
+        return Set(readings.map(\.provider).filter {
+            ($0 == .claude && claude == .working) || ($0 == .codex && codex == .working)
+        })
+    }
+
+    static func showsIdleSymbol(status: ForecastStatus, hasTitle: Bool) -> Bool {
+        status == .limited || !hasTitle
     }
 
     static func symbol(for status: ForecastStatus) -> String {

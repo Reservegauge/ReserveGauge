@@ -5,19 +5,20 @@ import SwiftUI
 struct TrendsView: View {
     @EnvironmentObject var state: AppState
 
-    private var providers: [Provider] {
-        state.sortedEnabledProviders.filter { state.hasUsageHistory($0) }
-    }
-
     var body: some View {
+        let providers = Set(state.dashboardHistoryProviders)
         if !providers.isEmpty {
             Card {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Trend · this week vs last")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Theme.textSecondary)
-                    ForEach(providers, id: \.self) { provider in
-                        row(provider)
+                    ForEach(state.settings.dashboardProviders) { item in
+                        if let provider = item.forecastProvider, providers.contains(provider) {
+                            row(provider)
+                        } else {
+                            NoDashboardHistoryRow(provider: item)
+                        }
                     }
                 }
             }

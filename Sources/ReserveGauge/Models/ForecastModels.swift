@@ -86,6 +86,48 @@ struct ScenarioResult: Identifiable, Hashable {
     var confidence: SourceConfidence
     var assumptions: [String]
     var evidenceLabel: String = "Default estimate"
+    var effortTier: String?
+
+    enum LimitOutcome {
+        case withinLimit
+        case atLimitAtReset
+        case runsOutBeforeReset
+        case overLimitByReset
+        case unknown
+    }
+
+    var limitOutcome: LimitOutcome {
+        if runOutAt != nil { return .runsOutBeforeReset }
+        guard let projected = projectedUsedAtReset, projected.isFinite else { return .unknown }
+        if projected > 100 { return .overLimitByReset }
+        if projected == 100 { return .atLimitAtReset }
+        return .withinLimit
+    }
+
+    enum Comparison: Equatable {
+        case runOutBeforeReset(scenarioEarly: TimeInterval, currentEarly: TimeInterval)
+        case runOutShift(TimeInterval)
+        case quotaChange(Double)
+        case staysWithinLimit
+        case hitsLimit
+    }
+
+    func comparison(to forecast: ForecastResult) -> Comparison? {
+        if let original = forecast.runOutAt, let scenario = runOutAt {
+            if let reset = forecast.resetAt, scenario < reset, original < reset {
+                return .runOutBeforeReset(scenarioEarly: reset.timeIntervalSince(scenario),
+                                          currentEarly: reset.timeIntervalSince(original))
+            }
+            let shift = scenario.timeIntervalSince(original)
+            return abs(shift) >= 60 ? .runOutShift(shift) : nil
+        }
+        guard let original = forecast.projectedUsedAtReset, let scenario = projectedUsedAtReset else { return nil }
+        if forecast.runOutAt != nil, scenario < 100 { return .staysWithinLimit }
+        if runOutAt != nil, original < 100 { return .hitsLimit }
+        guard forecast.runOutAt == nil, runOutAt == nil, original <= 100, scenario <= 100 else { return nil }
+        let change = original - scenario
+        return abs(change) >= 0.5 ? .quotaChange(change) : nil
+    }
 }
 
 /// Pace analysis for long windows (weekly / 7-day).
@@ -115,4 +157,6 @@ struct Recommendation: Identifiable, Hashable {
     var provider: Provider?
     var status: ForecastStatus
     var message: String
+    /// A standardised next step for recommendations that can share one row.
+    var dashboardAction: String?
 }

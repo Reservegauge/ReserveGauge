@@ -23,6 +23,16 @@ enum Theme {
     static let neutral = Color.white.opacity(0.30)
     static let accent = Color(red: 0.45, green: 0.62, blue: 1.0)
 
+    static func quotaTint(for provider: DisplayProvider) -> Color {
+        switch provider {
+        case .codex: return Color(red: 97 / 255, green: 191 / 255, blue: 1)
+        case .claude: return Color(red: 246 / 255, green: 161 / 255, blue: 125 / 255)
+        case .grok: return Color(red: 183 / 255, green: 197 / 255, blue: 215 / 255)
+        case .antigravity: return Color(red: 152 / 255, green: 151 / 255, blue: 239 / 255)
+        case .copilot: return neutral
+        }
+    }
+
     static func color(for status: ForecastStatus) -> Color {
         switch status {
         case .safe: return safe
@@ -77,41 +87,34 @@ struct Card<Content: View>: View {
     }
 }
 
-/// Small pill status indicator.
-struct StatusPill: View {
-    var text: String
-    var color: Color
-    var filled: Bool = false
-    @State private var pulse = false
+struct ProviderReadingLabel: View {
+    let freshness: String
+    let source: String
 
     var body: some View {
-        HStack(spacing: 4) {
-            Circle().fill(color).frame(width: 6, height: 6)
-            Text(text)
-                .font(.system(size: 11, weight: .semibold))
-                .contentTransition(.numericText())
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 3)
-        // Paint the status colour directly. macOS 26 Liquid Glass desaturates a
-        // tinted glassEffect so heavily that "Safe" green read as grey, so a
-        // status chip uses a translucent coloured capsule + coloured text/dot
-        // where the colour actually shows.
-        .background(Capsule().fill(filled ? color.opacity(0.22) : Color.white.opacity(0.08)))
-        .overlay(Capsule().strokeBorder(
-            filled ? color.opacity(0.5) : Color.white.opacity(0.16), lineWidth: 0.75))
-        .foregroundStyle(filled ? color : Theme.textPrimary)
-        .scaleEffect(pulse ? 1.02 : 1)
-        .shadow(color: color.opacity(pulse ? 0.18 : 0), radius: pulse ? 3 : 0)
-        .onChange(of: text) { _ in
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.5)) { pulse = true }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.34) {
-                withAnimation(.spring(response: 0.45, dampingFraction: 0.7)) { pulse = false }
-            }
-        }
+        Text(freshness == source ? freshness : "\(freshness) · \(source)")
+            .font(.system(size: 9.5))
+            .foregroundStyle(freshness == "live" ? Theme.safe : Theme.textTertiary)
+    }
+}
+
+/// Compact text status, tinted with the same colour as its forecast or connection.
+struct StatusPill: View {
+    let text: String
+    let color: Color
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 11, weight: .semibold))
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .foregroundStyle(color)
+            .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
     }
 }
 
 extension ForecastStatus {
-    var pill: StatusPill { StatusPill(text: pillLabel, color: Theme.color(for: self), filled: true) }
+    var pill: StatusPill { StatusPill(text: pillLabel, color: Theme.color(for: self)) }
 }

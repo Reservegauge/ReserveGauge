@@ -19,7 +19,8 @@ let package = Package(
             resources: [
                 .copy("Scripts/reservegauge-claude-statusline-bridge.py"),
                 .copy("Scripts/reservegauge-activity.py"),
-                .copy("Scripts/reservegauge-codex-notify.py")
+                .copy("Scripts/reservegauge-codex-notify.py"),
+                .copy("Resources/ProviderMarks")
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v5)

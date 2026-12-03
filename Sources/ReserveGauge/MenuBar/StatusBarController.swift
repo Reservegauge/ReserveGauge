@@ -22,32 +22,20 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
 
     private var cancellable: AnyCancellable?
     private var activityCancellable: AnyCancellable?
+    private var displayAccessibilityCancellable: AnyCancellable?
+    private let logoTide = MenuBarLogoTide()
     private var tickTimer: Timer?
     private var hotKeyRef: EventHotKeyRef?
 
-    // Activity orb. The arc rotates only while a tool is working, and the spin is
-    // a Core Animation animation rather than a redraw timer, so it costs this
-    // process nothing per frame.
-    private var orb: ActivityOrb?
-    /// A fully transparent image the same size as the orb canvas. It is assigned
-    /// once and never changes: its only job is to make the button reserve the
-    /// orb's width so the title still lays out to its right.
-    private lazy var orbSpacerImage: NSImage = {
-        let img = NSImage(size: ActivityOrb.canvasSize)
-        img.lockFocus(); img.unlockFocus()   // once, at startup — not per frame
-        return img
-    }()
+    private let leadingMarkWidth = MenuBarMarks.stackedLogoSize + 4
+    private lazy var activitySpacers = (1...2).map { count in
+        NSImage(size: NSSize(width: CGFloat(count) * leadingMarkWidth, height: MenuBarMarks.stackedLogoSize))
+    }
     private var completionPreview: Task<Void, Never>?
-    private var claudeOrb: ToolActivity = .idle
-    private var codexOrb: ToolActivity = .idle
-    private var claudeCount: Int = 0
-    private var codexCount: Int = 0
-
-    // Approved orb colours.
-    private static let orbBlue = NSColor(srgbRed: 0x4d / 255, green: 0x9f / 255, blue: 0xff / 255, alpha: 1) // #4d9fff, brighter for menu-bar contrast
-    private static let orbAmber = NSColor(srgbRed: 0xff / 255, green: 0x9f / 255, blue: 0x0a / 255, alpha: 1) // #ff9f0a
-    private static let orbGreen = NSColor(srgbRed: 0x34 / 255, green: 0xc7 / 255, blue: 0x59 / 255, alpha: 1) // #34c759
-    private static let orbGrey = NSColor(white: 0.55, alpha: 0.55) // dim hollow ring for an idle slot
+    private var claudeActivity: ToolActivity = .idle
+    private var codexActivity: ToolActivity = .idle
+    private var claudeCount = 0
+    private var codexCount = 0
 
     init(state: AppState) {
         self.state = state
@@ -87,6 +75,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
             .sink { [weak self] claude, codex, claudeN, codexN in
                 self?.applyActivityState(claude: claude, codex: codex, claudeN: claudeN, codexN: codexN)
             }
+        displayAccessibilityCancellable = NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.updateButton() }
         // The menu-bar title is also refreshed on every state change (sink above),
         // so this timer only keeps the minute-scale countdown current — 60s is
         // ample and halves the idle wakeups vs the old 30s.
@@ -142,87 +134,126 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
     // MARK: - Button
 
     func updateButton() {
-        updateIcon()
         updateText()
+        updateIcon()
+        updateLogoTide()
     }
 
-    /// The icon only — the one part the orb animation redraws per frame. With the
-    /// feature on both variants use the same fixed canvas, so swapping the image
-    /// never changes the item's width and so never triggers a title relayout.
+    private var leadingActivity: [DisplayProvider] {
+        guard state.settings.activityOrbEnabled, !state.settings.menuBarDisplayMode.showsProviderMarks,
+              MenuBarTitleBuilder.status(state: state) != .limited else { return [] }
+        return state.settings.menuBarProviders.filter {
+            ($0 == .codex && codexActivity == .working) || ($0 == .claude && claudeActivity == .working)
+        }
+    }
+
+    private func updateLogoTide() {
+        guard let button = statusItem.button else { return }
+        if displayedMarksMode == .stackedProviderMarks {
+            logoTide.updateStacked(in: button, readings: displayedMarks ?? [],
+                                   working: displayedWorkingMarks, animated: displayedAnimatedMarks)
+            return
+        }
+
+        let positions: [(DisplayProvider, CGPoint)]
+        let working: Set<DisplayProvider>
+        if displayedMarksMode == .providerMarks {
+            let rect = button.cell?.titleRect(forBounds: button.bounds) ?? button.bounds
+            let leading = rect.midX - button.attributedTitle.size().width / 2
+            positions = MenuBarMarks.inlineLogoCentres(in: button.attributedTitle).map {
+                ($0.0, CGPoint(x: leading + $0.1, y: rect.midY))
+            }
+            working = displayedWorkingMarks
+        } else {
+            let providers = leadingActivity
+            let rect = (button.cell as? NSButtonCell)?.imageRect(forBounds: button.bounds) ?? button.bounds
+            positions = providers.enumerated().map { index, provider in
+                (provider, CGPoint(x: rect.minX + (CGFloat(index) + 0.5) * leadingMarkWidth, y: rect.midY))
+            }
+            working = Set(providers)
+        }
+        let animated = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? [] : working
+        logoTide.update(in: button, positions: positions, working: working, animated: animated)
+    }
+
     private func updateIcon() {
         guard let button = statusItem.button else { return }
         let status = MenuBarTitleBuilder.status(state: state)
+        let hasTitle = state.settings.menuBarDisplayMode.showsProviderMarks
+            ? displayedMarks?.isEmpty == false : !button.title.isEmpty
+        let idleSymbol = MenuBarTitleBuilder.showsIdleSymbol(status: status, hasTitle: hasTitle)
+            ? symbolImage(for: status) : nil
 
-        // With the activity feature on, the icon keeps a constant width whatever
-        // the state, so the menu bar never shifts as agents start/stop: idle
-        // centres the SF Symbol in the same canvas the orbs use, active shows the
-        // two-slot composite. With the feature off, use the compact symbol.
         if !state.settings.activityOrbEnabled {
             completionPreview?.cancel()
             completionPreview = nil
-            orb?.stopAll()
-            orb?.container.isHidden = true
-            button.image = symbolImage(for: status)
-            return
         }
 
-        if claudeOrb != .working && codexOrb != .working {
-            orb?.stopAll()
-            orb?.container.isHidden = true
-            button.image = idleIconImage(for: status, showCompletion: completionPreview != nil)
-            return
+        let count = leadingActivity.count
+        if count > 0 {
+            button.image = activitySpacers[count - 1]
+        } else if !state.settings.menuBarDisplayMode.showsProviderMarks,
+                  completionPreview != nil, status != .limited {
+            button.image = completionSymbol()
+        } else {
+            button.image = idleSymbol
         }
-
-        let orb = existingOrb(for: button)
-        orb.container.isHidden = false
-        button.image = orbSpacerImage
-        orb.reposition(in: button)
-        let running: [ToolActivity] = [claudeOrb, codexOrb].map { $0 == .working ? .working : .idle }
-        orb.apply(states: running, counts: [claudeCount, codexCount])
-    }
-
-    private func existingOrb(for button: NSButton) -> ActivityOrb {
-        if let orb { return orb }
-        let o = ActivityOrb(slotColors: [Self.orbBlue, Self.orbAmber],
-                            doneColor: Self.orbGreen, idleColor: Self.orbGrey)
-        o.attach(to: button)
-        orb = o
-        return o
     }
 
     private var displayedMarks: [MenuBarQuotaReading]?
+    private var displayedMarksMode: MenuBarDisplayMode?
+    private var displayedWorkingMarks: Set<DisplayProvider> = []
+    private var displayedAnimatedMarks: Set<DisplayProvider> = []
 
     /// The title and tooltip. Assigning `title` re-measures the button and
     /// renegotiates the status item's width with WindowServer, so it is written
-    /// only when the text actually changed — and never from the orb's per-frame
-    /// redraw, which used to drive that relayout at 30 Hz for as long as any
-    /// agent was working.
+    /// only when the text actually changed. Ink Tide runs on compositor layers.
     private func updateText() {
         guard let button = statusItem.button else { return }
-        if state.settings.menuBarDisplayMode == .providerMarks {
+        let mode = state.settings.menuBarDisplayMode
+        if mode.showsProviderMarks {
             let readings = MenuBarTitleBuilder.quotaReadings(state: state)
-            if displayedMarks != readings {
+            let stacked = mode == .stackedProviderMarks
+            let working = MenuBarTitleBuilder.workingProviderMarks(readings, claude: claudeActivity, codex: codexActivity,
+                enabled: state.settings.activityOrbEnabled)
+            let animated = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? [] : working
+            if displayedMarks != readings || displayedMarksMode != mode || displayedWorkingMarks != working
+                || displayedAnimatedMarks != animated {
                 displayedMarks = readings
-                button.attributedTitle = MenuBarMarks.title(readings)
-                orb?.reposition(in: button)
+                displayedMarksMode = mode
+                displayedWorkingMarks = working
+                displayedAnimatedMarks = animated
+                let layered = Set(readings.map(\.provider))
+                button.attributedTitle = MenuBarMarks.title(readings, stacked: stacked, layered: layered)
             }
             let spoken = MenuBarMarks.accessibilityLabel(readings, showRemaining: state.settings.showRemaining)
-            button.setAccessibilityLabel(spoken.isEmpty ? "ReserveGauge, awaiting quota" : "ReserveGauge, \(spoken)")
+            let label = spoken.isEmpty ? "ReserveGauge, awaiting quota" : "ReserveGauge, \(spoken)"
+            button.setAccessibilityLabel(([label] + activityDescriptions(working)).joined(separator: ", "))
         } else {
             if displayedMarks != nil {
                 displayedMarks = nil
-                button.setAccessibilityLabel(nil)
+                displayedMarksMode = nil
+                displayedWorkingMarks = []
+                displayedAnimatedMarks = []
                 button.attributedTitle = NSAttributedString()
             }
             let title = MenuBarTitleBuilder.title(state: state)
-            let newTitle = title.isEmpty ? "" : " " + title
-            if button.title != newTitle {
-                button.title = newTitle
-                orb?.reposition(in: button)
-            }
+            if button.title != title { button.title = title }
+            let working = activityDescriptions(Set(leadingActivity))
+            button.setAccessibilityLabel(working.isEmpty ? nil : (["ReserveGauge", title] + working).joined(separator: ", "))
         }
-        let tip = "ReserveGauge — \(MenuBarTitleBuilder.status(state: state).pillLabel)  (⌥⌘G)"
+        let activity = activityDescriptions(displayedWorkingMarks.union(Set(leadingActivity)))
+        let tip = (["ReserveGauge — \(MenuBarTitleBuilder.status(state: state).pillLabel)  (⌥⌘G)"] + activity)
+            .joined(separator: "\n")
         if button.toolTip != tip { button.toolTip = tip }
+    }
+
+    private func activityDescriptions(_ providers: Set<DisplayProvider>) -> [String] {
+        [DisplayProvider.codex, .claude].compactMap { provider in
+            guard providers.contains(provider) else { return nil }
+            let count = provider == .codex ? codexCount : claudeCount
+            return count > 1 ? "\(provider.name), \(count) agents working" : "\(provider.name), working"
+        }
     }
 
     /// The compact template SF Symbol (feature off).
@@ -235,31 +266,18 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
         return image
     }
 
-    /// The SF Symbol centred in the same fixed canvas the orb composite uses, so
-    /// turning agents on/off doesn't change the menu-bar item width.
-    private func idleIconImage(for status: ForecastStatus, showCompletion: Bool) -> NSImage {
-        let size = NSSize(width: 36, height: 18)
-        let image = NSImage(size: size)
-        image.lockFocus()
-        let symbol = showCompletion && status != .limited
-            ? NSImage(systemSymbolName: "checkmark", accessibilityDescription: "Agent finished")?
-                .withSymbolConfiguration(.init(pointSize: 14, weight: .medium))
-            : symbolImage(for: status)
-        if let sym = symbol {
-            let s = sym.size
-            sym.draw(at: NSPoint(x: (size.width - s.width) / 2, y: (size.height - s.height) / 2),
-                     from: .zero, operation: .sourceOver, fraction: 1)
-        }
-        image.unlockFocus()
-        image.isTemplate = true   // keep the glyph menu-bar-tinted
+    private func completionSymbol() -> NSImage? {
+        let image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "Agent finished")?
+            .withSymbolConfiguration(.init(pointSize: 14, weight: .medium))
+        image?.isTemplate = true
         return image
     }
 
-    // MARK: - Activity orb
+    // MARK: - Activity
 
     private func applyActivityState(claude: ToolActivity, codex: ToolActivity, claudeN: Int, codexN: Int) {
-        let finished = (claudeOrb == .working && claude == .done) || (codexOrb == .working && codex == .done)
-        let started = (claudeOrb != .working && claude == .working) || (codexOrb != .working && codex == .working)
+        let finished = (claudeActivity == .working && claude == .done) || (codexActivity == .working && codex == .done)
+        let started = (claudeActivity != .working && claude == .working) || (codexActivity != .working && codex == .working)
         if started || finished {
             completionPreview?.cancel()
             completionPreview = nil
@@ -272,22 +290,11 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
                 self?.updateIcon()
             }
         }
-        claudeOrb = claude
-        codexOrb = codex
+        claudeActivity = claude
+        codexActivity = codex
         claudeCount = claudeN
         codexCount = codexN
-        // The spin starts/stops inside the orb itself, driven by these states.
         updateButton()
-    }
-
-    /// Spin period in seconds, shared with the in-app arc so both match.
-    static let orbSpinPeriod: Double = 1.5
-
-    /// Current spin angle derived from the wall clock, so independent renderers
-    /// (AppKit menu bar + SwiftUI popover) stay phase-locked instead of drifting.
-    static func clockSpinAngle() -> CGFloat {
-        let t = Date().timeIntervalSinceReferenceDate
-        return CGFloat((t.truncatingRemainder(dividingBy: orbSpinPeriod) / orbSpinPeriod) * 360)
     }
 
     // MARK: - Show / toggle

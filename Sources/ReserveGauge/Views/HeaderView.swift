@@ -1,19 +1,28 @@
+import AppKit
 import SwiftUI
 
 struct HeaderView: View {
-    @EnvironmentObject var state: AppState
     var onSettings: () -> Void
     var onRefresh: () -> Void
 
+    private static let appMark = Bundle.main.url(forResource: "AppIcon", withExtension: "icns")
+        .flatMap(NSImage.init(contentsOf:))
+
     var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            HStack(spacing: 7) {
-                Image(systemName: "chart.line.uptrend.xyaxis")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Theme.accent)
+        HStack(alignment: .center, spacing: 12) {
+            HStack(spacing: 9) {
+                if let mark = Self.appMark {
+                    Image(nsImage: mark)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 26, height: 26)
+                        .accessibilityHidden(true)
+                }
                 Text("ReserveGauge")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 16, weight: .semibold))
+                    .tracking(-0.24)
                     .foregroundStyle(Theme.textPrimary)
+                    .accessibilityAddTraits(.isHeader)
             }
 
             Spacer()

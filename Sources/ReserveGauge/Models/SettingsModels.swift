@@ -6,6 +6,7 @@ enum MenuBarDisplayMode: String, Codable, CaseIterable, Identifiable {
     case auto
     case compact
     case providerMarks
+    case stackedProviderMarks
     case forecast
     case providerFocus
     case minimal
@@ -18,6 +19,7 @@ enum MenuBarDisplayMode: String, Codable, CaseIterable, Identifiable {
         case .auto: return "Auto"
         case .compact: return "Selected providers"
         case .providerMarks: return "Provider marks"
+        case .stackedProviderMarks: return "Stacked provider marks"
         case .forecast: return "Status word"
         case .providerFocus: return "Focused provider"
         case .minimal: return "Minimal numbers"
@@ -30,14 +32,15 @@ enum MenuBarDisplayMode: String, Codable, CaseIterable, Identifiable {
         case .auto: return "Percentages when healthy, switches to a status word when at risk."
         case .compact: return "Shows a labelled quota percentage for each provider with readings."
         case .providerMarks: return "Shows each provider’s mark beside its quota percentage."
+        case .stackedProviderMarks: return "Puts each provider’s mark above its quota figure."
         case .forecast: return "A status word for the worst provider: Safe / Watch / Risky, or “1h left”."
         case .providerFocus: return "Shows one provider’s five-hour and weekly readings when available."
         case .minimal: return "Shows quota figures in the order listed in the preview."
         }
     }
 
-    /// Whether the menu bar item shows text beside the gauge icon.
     var showsText: Bool { self != .iconOnly }
+    var showsProviderMarks: Bool { self == .providerMarks || self == .stackedProviderMarks }
 }
 
 /// A provider with quota that can be displayed on either surface.
@@ -93,6 +96,10 @@ struct AppSettings: Codable, Hashable {
 
     var dashboardProviders: [DisplayProvider] {
         trackedDisplayProviders.filter { !hiddenDashboardProviders.contains($0) }
+    }
+
+    var showsDashboardAgents: Bool {
+        activityOrbEnabled && showAgentsInApp && !dashboardProviders.isEmpty
     }
 
     var menuBarProviders: [DisplayProvider] {
