@@ -1,17 +1,5 @@
 import Foundation
 
-/// Long-window projection. With enough recent observed quota coverage it uses
-/// model-neutral quota percentages; otherwise it falls back to local token history.
-struct CalibratedProjection: Hashable {
-    var projectedUsedAtReset: Double   // raw quota demand
-    var activeDays: Int                 // days with real usage in the last week (calibration depth)
-    var usageAheadOfUsual: Bool         // current quota use ahead of the usual profile
-    var projectedCurve: [ForecastCurvePoint]   // now → reset, weighted by daily rhythm
-    var quotaEvidenceStart: Date? = nil
-    var quotaEvidenceEnd: Date? = nil
-    var quotaHistoryDays: Double = 0
-}
-
 enum CalibratedForecast {
     /// When true, project() prints every intermediate term to stdout. CLI-only diagnostic.
     static var debug = false
@@ -42,15 +30,7 @@ enum CalibratedForecast {
             // The recent quota pattern already contains the user's real mix of models
             // and effort settings. Scaling it by a token-derived factor would
             // reintroduce the model sensitivity this forecast avoids.
-            return CalibratedProjection(
-                projectedUsedAtReset: quotaPattern.projectedUsedAtReset,
-                activeDays: activeDays,
-                usageAheadOfUsual: quotaPattern.usageAheadOfUsual,
-                projectedCurve: quotaPattern.projectedCurve,
-                quotaEvidenceStart: quotaPattern.evidenceStart,
-                quotaEvidenceEnd: quotaPattern.evidenceEnd,
-                quotaHistoryDays: quotaPattern.observedDays
-            )
+            return CalibratedProjection(quotaPattern, activeDays: activeDays)
         }
         guard tokensThisWindow > 0, used > 0, baselineDaily > 0 else { return nil }
 

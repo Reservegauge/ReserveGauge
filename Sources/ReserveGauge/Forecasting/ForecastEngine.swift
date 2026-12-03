@@ -151,6 +151,68 @@ enum ForecastEngine {
         )
     }
 
+    /// Compose the dashboard result from evidence available at the time of the forecast.
+    /// Live callers can supply the token-history fallback and the user's effort scale
+    /// via their calibration closure. Replay has only the archived quota observations.
+    static func selection(
+        provider: Provider, window: WindowKind, snapshots: [UsageSnapshot],
+        basis: ForecastBasis, now: Date,
+        allowCalibration: Bool = true, reliableConfidence: @autoclosure () -> Bool = true,
+        projection: (UsageSnapshot, [UsageSnapshot], Date) -> CalibratedProjection? = { anchor, series, time in
+            RecentQuotaForecast.project(current: anchor, snapshots: series, now: time)
+                .map { CalibratedProjection($0, activeDays: 0) }
+        }
+    ) -> (forecast: ForecastResult, calibration: CalibratedProjection?, anchor: UsageSnapshot?) {
+        let series = snapshots.filter { $0.provider == provider && $0.windowKind == window && $0.timestamp <= now }
+        var result = forecast(provider: provider, window: window, snapshots: series, basis: basis, now: now)
+        guard [.sevenDay, .weekly, .monthly].contains(window),
+              result.status != .limited, result.status != .noData,
+              let latest = series.max(by: { $0.timestamp < $1.timestamp }) else { return (result, nil, nil) }
+        let anchor = series.filter {
+            RecentQuotaForecast.sameQuota($0, as: latest) && $0.sourceConfidence != .low
+                && ($0.windowStart.map { $0 <= now } ?? false) && ($0.resetAt.map { now < $0 } ?? false)
+        }.max(by: { $0.timestamp < $1.timestamp }) ?? latest
+        let calibration = allowCalibration ? projection(anchor, series, now) : nil
+        if basis == .smart, let cp = calibration {
+            let projectedNow = cp.quotaEvidenceStart != nil
+                ? (cp.projectedCurve.first?.usedPercent ?? anchor.usedPercent)
+                : anchor.usedPercent
+            result.currentUsedPercent = projectedNow
+            result.currentRemainingPercent = max(0, 100 - projectedNow)
+            result.resetAt = anchor.resetAt
+            result.timeUntilReset = anchor.resetAt?.timeIntervalSince(now)
+            result.projectedUsedAtReset = cp.projectedUsedAtReset
+            result.projectedRemainingAtReset = max(0, 100 - cp.projectedUsedAtReset)
+            result.burnRatePercentPerHour = result.timeUntilReset.flatMap { duration in
+                duration > 0 ? (cp.projectedUsedAtReset - projectedNow) / (duration / 3600) : nil
+            }
+            result.projectedCurve = cp.projectedCurve   // daily-rhythm forecast line
+            result.hasUsualPatternHistory = true
+            result.baselineEvidenceStart = cp.quotaEvidenceStart
+            result.baselineEvidenceEnd = cp.quotaEvidenceEnd
+            result.runOutAt = ForecastEngine.runOut(on: cp.projectedCurve)
+            result.limitBeforeReset = result.runOutAt != nil
+            result.estimatedTimeToLimit = result.runOutAt?.timeIntervalSince(now)
+            result.humanSummary = cp.quotaEvidenceStart != nil
+                ? "From your recent quota usage: ~\(NumberFormatting.percent(cp.projectedUsedAtReset)) used at reset (est.)."
+                : "From your usage history: ~\(NumberFormatting.percent(cp.projectedUsedAtReset)) used at reset (est.)."
+            // Full quota cycles provide model-neutral evidence;
+            // otherwise retain confidence from the token history.
+            result.confidence = cp.quotaHistoryDays >= 7 ? .high
+                : (cp.quotaEvidenceStart != nil ? .medium
+                    : (cp.activeDays >= 5 ? .high
+                        : (cp.activeDays >= 3 ? .medium : result.confidence)))
+            // A genuinely pooled team seat (no per-user tier)
+            // can't be forecast reliably, so cap its confidence.
+            // Team seats WITH a per-user tier expose real
+            // individual usage and keep full confidence.
+            if provider == .claude, result.confidence == .high, !reliableConfidence() { result.confidence = .medium }
+        }
+        result.status = weeklyStatus(projectedUsed: result.projectedUsedAtReset ?? result.currentUsedPercent,
+                                     currentUsed: result.currentUsedPercent)
+        return (conservative(result, snapshots: series, now: now), calibration, anchor)
+    }
+
     /// Smart long windows compare the usual pattern with a sustained recent day.
     /// Keep one selected result so charts, status and advice cannot disagree.
     static func conservative(_ usual: ForecastResult, snapshots: [UsageSnapshot], now: Date) -> ForecastResult {

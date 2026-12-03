@@ -160,3 +160,15 @@ struct Recommendation: Identifiable, Hashable {
     /// A standardised next step for recommendations that can share one row.
     var dashboardAction: String?
 }
+
+/// Long-window projection. With enough recent observed quota coverage it uses
+/// model-neutral quota percentages; otherwise it falls back to local token history.
+struct CalibratedProjection: Hashable {
+    var projectedUsedAtReset: Double   // raw quota demand
+    var activeDays: Int                 // days with real usage in the last week (calibration depth)
+    var usageAheadOfUsual: Bool         // current quota use ahead of the usual profile
+    var projectedCurve: [ForecastCurvePoint]   // now → reset, weighted by daily rhythm
+    var quotaEvidenceStart: Date? = nil
+    var quotaEvidenceEnd: Date? = nil
+    var quotaHistoryDays: Double = 0
+}

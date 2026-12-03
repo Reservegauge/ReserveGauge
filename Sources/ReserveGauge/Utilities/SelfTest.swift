@@ -536,9 +536,8 @@ enum SelfTest {
         exit(0)
     }
 
-    /// `ReserveGauge --forecastbacktest` scores each raw snapshot basis over
-    /// every completed window still in the local snapshot archive. It does not
-    /// fabricate older Smart forecasts that were not recorded at the time.
+    /// `ReserveGauge --forecastbacktest` scores the raw bases and the dashboard Smart selector
+    /// using the quota evidence available at the time of each checkpoint.
     static func forecastBacktest() {
         let store = SnapshotStore()
         let snapshots = store.all()
@@ -557,18 +556,28 @@ enum SelfTest {
             }) {
                 print("  \(score.provider.displayName) \(score.windowKind.displayName) \(score.basis.shortLabel): n=\(score.checkpoints), windows=\(score.windows), MAE=\(String(format: "%.1f", score.meanAbsoluteErrorPP))pp, median=\(String(format: "%.1f", score.medianAbsoluteErrorPP))pp, bias=\(String(format: "%+.1f", score.signedBiasPP))pp")
             }
-            let best = report.scores.min(by: { $0.meanAbsoluteErrorPP < $1.meanAbsoluteErrorPP })!
-            if best.checkpoints < 24 || best.windows < 3 {
+            let eligible = report.scores.filter { $0.checkpoints >= 24 && $0.windows >= 3 }
+            if eligible.isEmpty {
                 print("  decision: insufficient evidence to select a new default (need 24 checkpoints across 3 windows)")
             } else {
-                print("  decision: candidate for review only, compare the best basis with the live ledger before changing the default")
+                print("  decision: compare eligible methods within each provider and window with settled live ledger forecasts before changing defaults")
             }
         }
         let ledger = ForecastLedger.all()
         let completed = ledger.filter(\.isComplete)
         let unscorable = ledger.filter { $0.isSettled && !$0.isComplete }
         print("Forecast ledger: \(ledger.count) checkpoint(s), \(completed.count) completed, \(unscorable.count) unscorable after a monitoring gap")
-        print("Note: retrospective scores benchmark snapshot-only bases. The ledger grades the exact live forecast shown from now on.")
+        let bySeries = Dictionary(grouping: completed) {
+            "\($0.provider.displayName) \($0.windowKind.displayName) \($0.basis.shortLabel)"
+        }
+        for group in bySeries.keys.sorted() {
+            let rows = bySeries[group] ?? []
+            let errors = rows.compactMap(\.errorPP)
+            guard !errors.isEmpty else { continue }
+            let mae = errors.map(abs).reduce(0, +) / Double(errors.count)
+            print("  live \(group): n=\(errors.count), windows=\(Set(rows.map(\.resetAt)).count), MAE=\(String(format: "%.1f", mae))pp")
+        }
+        print("Smart replay uses quota readings known at each checkpoint. The live ledger also captures the token-history fallback and effort settings in effect at the time.")
         exit(0)
     }
 

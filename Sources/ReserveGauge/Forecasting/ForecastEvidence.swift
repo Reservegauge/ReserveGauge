@@ -25,10 +25,8 @@ struct ForecastCheckpoint: Codable, Hashable {
 }
 
 /// Scores a forecast basis against every completed quota window still retained
-/// in the snapshot store. This deliberately uses only snapshots known at each
-/// checkpoint. It is a retrospective benchmark for the raw snapshot forecast,
-/// not a reconstruction of older Smart token-history forecasts that were not
-/// recorded at the time.
+/// in the snapshot store. Smart replays the dashboard selector with the quota evidence
+/// known at each checkpoint. Historical token and effort inputs are not archived.
 enum ForecastBacktest {
     struct Score: Hashable {
         var provider: Provider
@@ -60,38 +58,67 @@ enum ForecastBacktest {
     static func evaluate(snapshots: [UsageSnapshot], now: Date = Date()) -> Report {
         let sorted = snapshots.filter { $0.timestamp <= now && $0.usedPercent.isFinite }
             .sorted { $0.timestamp < $1.timestamp }
-        let completed = windowSeries(in: sorted).filter { series in
-            guard let reset = series.last?.resetAt else { return false }
-            return reset <= now
+        // Match quota identity before splitting at reset. Interleaved accounts and
+        // scoped limits must not supply one another's baselines or measured outcomes.
+        var histories: [[UsageSnapshot]] = []
+        for row in sorted {
+            // The dashboard consumes only the main Codex account quota.
+            if row.provider == .codex, row.source == "codex.app-server",
+               let id = row.limitId, id != "codex" { continue }
+            if let index = histories.firstIndex(where: {
+                guard let first = $0.first else { return false }
+                return first.provider == row.provider && first.windowKind == row.windowKind
+                    && RecentQuotaForecast.sameQuota(first, as: row)
+            }) {
+                histories[index].append(row)
+            } else {
+                histories.append([row])
+            }
         }
+        var completed = 0
         var errors: [ScoreKey: [Double]] = [:]
         var windows: [ScoreKey: Set<String>] = [:]
 
-        for series in completed {
-            guard let last = series.last, let reset = last.resetAt else { continue }
-            let observed = series.filter { $0.timestamp <= reset }
-            // A closed window is not necessarily a measured outcome. Use the
-            // same near-reset evidence horizon as the forward-recorded ledger.
-            guard let final = observed.last,
-                  final.timestamp >= reset.addingTimeInterval(-6 * 3600) else { continue }
-            let actual = observed.map(\.usedPercent).max() ?? 0
-            var selected = Set<UUID>()
-            for offset in checkpointOffsets {
-                let target = reset.addingTimeInterval(-offset)
-                guard let index = observed.indices.reversed().first(where: {
-                    observed[$0].timestamp <= target && $0 > observed.startIndex
-                }) else { continue }
-                let snapshot = observed[index]
-                guard selected.insert(snapshot.id).inserted else { continue }
-                let prefix = Array(observed[...index])
-                for basis in evaluatedBases {
-                    guard let projected = ForecastEngine.forecast(
-                        provider: snapshot.provider, window: snapshot.windowKind,
-                        snapshots: prefix, basis: basis, now: snapshot.timestamp
-                    ).projectedUsedAtReset else { continue }
-                    let key = ScoreKey(provider: snapshot.provider, windowKind: snapshot.windowKind, basis: basis)
-                    errors[key, default: []].append(actual - min(100, projected))
-                    windows[key, default: []].insert(windowKey(for: series))
+        for (group, history) in histories.enumerated() {
+            for series in windowSeries(in: history) {
+                guard let last = series.last, let reset = last.resetAt, reset <= now else { continue }
+                completed += 1
+                let observed = series.filter { $0.timestamp <= reset }
+                // A closed window is not necessarily a measured outcome. Use the
+                // same near-reset evidence horizon as the forward-recorded ledger.
+                guard let final = observed.last,
+                      final.timestamp >= reset.addingTimeInterval(-6 * 3600) else { continue }
+                let actual = observed.map(\.usedPercent).max() ?? 0
+                var selected = Set<UUID>()
+                for offset in checkpointOffsets {
+                    let target = reset.addingTimeInterval(-offset)
+                    guard let index = observed.indices.reversed().first(where: {
+                        observed[$0].timestamp <= target && $0 > observed.startIndex
+                    }) else { continue }
+                    let snapshot = observed[index]
+                    guard selected.insert(snapshot.id).inserted else { continue }
+                    let prefix = Array(observed[...index])
+                    for basis in evaluatedBases {
+                        let result: ForecastResult
+                        if basis == .smart {
+                            let known = Array(history.prefix { $0.timestamp <= snapshot.timestamp })
+                            let alongsideAggregate = snapshot.windowKind == .weekly && sorted.contains {
+                                $0.provider == snapshot.provider && $0.windowKind == .sevenDay
+                                    && $0.accountKey == snapshot.accountKey && $0.timestamp <= snapshot.timestamp
+                            }
+                            result = ForecastEngine.selection(
+                                provider: snapshot.provider, window: snapshot.windowKind, snapshots: known,
+                                basis: basis, now: snapshot.timestamp, allowCalibration: !alongsideAggregate
+                            ).forecast
+                        } else {
+                            result = ForecastEngine.forecast(provider: snapshot.provider, window: snapshot.windowKind,
+                                                             snapshots: prefix, basis: basis, now: snapshot.timestamp)
+                        }
+                        guard let projected = result.projectedUsedAtReset, projected.isFinite else { continue }
+                        let key = ScoreKey(provider: snapshot.provider, windowKind: snapshot.windowKind, basis: basis)
+                        errors[key, default: []].append(actual - min(100, projected))
+                        windows[key, default: []].insert("\(group)-\(windowKey(for: series))")
+                    }
                 }
             }
         }
@@ -109,37 +136,33 @@ enum ForecastBacktest {
         return Report(earliestSnapshot: sorted.first?.timestamp,
                       latestSnapshot: sorted.last?.timestamp,
                       retainedSnapshots: sorted.count,
-                      completedWindows: completed.count,
+                      completedWindows: completed,
                       scores: scores)
     }
 
     /// Split a provider/window series at the same reset signals the live
     /// forecaster uses, so no benchmark gets to see a later quota window.
-    static func windowSeries(in snapshots: [UsageSnapshot]) -> [[UsageSnapshot]] {
-        let bySeries = Dictionary(grouping: snapshots) { "\($0.provider.rawValue)-\($0.windowKind.rawValue)" }
+    private static func windowSeries(in sorted: [UsageSnapshot]) -> [[UsageSnapshot]] {
+        guard let first = sorted.first else { return [] }
         var result: [[UsageSnapshot]] = []
-        for source in bySeries.values {
-            let sorted = source.sorted { $0.timestamp < $1.timestamp }
-            guard !sorted.isEmpty else { continue }
-            var current: [UsageSnapshot] = [sorted[0]]
-            for snapshot in sorted.dropFirst() {
-                let previous = current.last!
-                let dropped = snapshot.usedPercent < previous.usedPercent - BurnRateCalculator.resetDropThreshold
-                let resetMoved: Bool
-                if let a = previous.resetAt, let b = snapshot.resetAt {
-                    resetMoved = abs(b.timeIntervalSince(a)) > BurnRateCalculator.resetTimeChangeThreshold
-                } else {
-                    resetMoved = false
-                }
-                if dropped || resetMoved {
-                    result.append(current)
-                    current = [snapshot]
-                } else {
-                    current.append(snapshot)
-                }
+        var current: [UsageSnapshot] = [first]
+        for snapshot in sorted.dropFirst() {
+            let previous = current.last!
+            let dropped = snapshot.usedPercent < previous.usedPercent - BurnRateCalculator.resetDropThreshold
+            let resetMoved: Bool
+            if let a = previous.resetAt, let b = snapshot.resetAt {
+                resetMoved = abs(b.timeIntervalSince(a)) > BurnRateCalculator.resetTimeChangeThreshold
+            } else {
+                resetMoved = false
             }
-            result.append(current)
+            if dropped || resetMoved {
+                result.append(current)
+                current = [snapshot]
+            } else {
+                current.append(snapshot)
+            }
         }
+        result.append(current)
         return result
     }
 

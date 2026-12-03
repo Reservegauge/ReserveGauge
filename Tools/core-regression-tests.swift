@@ -26,6 +26,7 @@ enum CoreRegressionTests {
             if !passed { failures += 1 }
             print("\(passed ? "PASS" : "FAIL") · \(name)")
         }
+        try sharedForecastChecks(check)
         scenarioRegressionChecks(check)
         // Evidence labels describe the actual span, not a fixed 14-day promise.
         var evidence = ForecastEngine.forecast(provider: .codex, window: .sevenDay,

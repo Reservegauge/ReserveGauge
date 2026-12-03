@@ -23,6 +23,7 @@ swiftc -swift-version 5 -module-cache-path "$work/modules" \
   Sources/ReserveGauge/Forecasting/ForecastEngine.swift \
   Sources/ReserveGauge/Forecasting/RecommendationEngine.swift \
   Sources/ReserveGauge/Forecasting/ScenarioEngine.swift \
+  Tools/shared-forecast-tests.swift \
   Tools/scenario-regression-tests.swift \
   Sources/ReserveGauge/Storage/SnapshotStore.swift \
   Tools/core-regression-tests.swift \

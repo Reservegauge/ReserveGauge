@@ -709,108 +709,43 @@ final class AppState: ObservableObject {
 
             for window in windows {
                 let series = snaps.filter { $0.provider == provider && $0.windowKind == window }
-                let result = ForecastEngine.forecast(
-                    provider: provider, window: window,
-                    snapshots: series, basis: settings.forecastBasis, now: now
-                )
+                let scopedAlongsideAggregate = window == .weekly && windows.contains(.sevenDay)
+                let calKey = "\(provider.rawValue)-long"
+                let selection = ForecastEngine.selection(
+                    provider: provider, window: window, snapshots: series,
+                    basis: settings.forecastBasis, now: now,
+                    allowCalibration: !settings.demoMode && !scopedAlongsideAggregate,
+                    reliableConfidence: provider != .claude || ClaudeOAuthUsage.forecastsReliable
+                ) { anchor, readings, time in
+                    let effortScale = AppState.claudeEffortScale(
+                        provider: provider, snaps: snaps, current: claudeCurrent, now: time)
+                    return CalibratedForecast.project(provider: provider, longSnapshot: anchor,
+                                                      history: history, quotaSnapshots: readings, effortScale: effortScale,
+                                                      calibrationFactor: ForecastCalibration.factor(calKey), now: time)
+                }
+                let result = selection.forecast
                 newForecasts[result.id] = result
-                if window == .fiveHour { fiveHour = result; latestSnap = series.sorted { $0.timestamp < $1.timestamp }.last }
-                if window == .sevenDay || window == .weekly || window == .monthly {
-                    let scopedAlongsideAggregate = window == .weekly && windows.contains(.sevenDay)
-                    if !scopedAlongsideAggregate { longWindow = result }
-                    if let latest = series.sorted(by: { $0.timestamp < $1.timestamp }).last {
-                        observations[result.id] = latest
-                        let p = PaceCalculator.pace(snapshot: latest, now: now)
-                        if !scopedAlongsideAggregate { newPaces[provider] = p; pace = p }
-
-                        var patched = result
-                        // Effort-aware: if the user's CURRENT effort differs from the
-                        // effort the recent readings were taken at, scale projected
-                        // future burn by the ratio of their multipliers (e.g. dropping
-                        // to low effort lowers the projection).
-                        let effortScale = AppState.claudeEffortScale(
-                            provider: provider, snaps: snaps, current: claudeCurrent, now: now)
-                        let calKey = "\(provider.rawValue)-long"
-                        let quotaAnchor = series.filter {
-                            RecentQuotaForecast.sameQuota($0, as: latest) && $0.timestamp <= now
-                                && $0.sourceConfidence != .low
-                                && ($0.windowStart.map { $0 <= now } ?? false)
-                                && ($0.resetAt.map { now < $0 } ?? false)
+                let latest = series.max(by: { $0.timestamp < $1.timestamp })
+                if window == .fiveHour { fiveHour = result; latestSnap = latest }
+                if [.sevenDay, .weekly, .monthly].contains(window) {
+                    if let latest { observations[result.id] = latest }
+                    if !scopedAlongsideAggregate {
+                        longWindow = result
+                        if let latest {
+                            let p = PaceCalculator.pace(snapshot: latest, now: now)
+                            newPaces[provider] = p
+                            pace = p
                         }
-                            .max(by: { $0.timestamp < $1.timestamp }) ?? latest
-                        if result.status != .limited, result.status != .noData, !settings.demoMode, !scopedAlongsideAggregate,
-                           let cp = CalibratedForecast.project(provider: provider, longSnapshot: quotaAnchor,
-                                                               history: history, quotaSnapshots: series,
-                                                               effortScale: effortScale,
-                                                               calibrationFactor: ForecastCalibration.factor(calKey), now: now) {
-                            // Calibrated projection always powers the "days of usual
-                            // usage" headroom and run-out insights (basis-independent).
-                            newCalibrated[provider] = cp
-                            // Learn from outcomes: grade past projections at each reset
-                            // and self-correct this window's factor over time.
-                            if cp.quotaEvidenceStart == nil {
-                                ForecastCalibration.observe(key: calKey, resetAt: quotaAnchor.resetAt,
-                                                            currentUsed: quotaAnchor.usedPercent,
-                                                            predictedFinalUsed: cp.projectedUsedAtReset)
-                            } else {
-                                ForecastCalibration.discardTracking(calKey)
-                            }
-                            // ...but it only drives the forecast line on "Smart". The
-                            // time options keep their own burn-rate projection so the
-                            // chart changes when you pick 30m / 1h / 3h / 6h.
-                            if settings.forecastBasis == .smart {
-                                let projectedNow = cp.quotaEvidenceStart != nil
-                                    ? (cp.projectedCurve.first?.usedPercent ?? quotaAnchor.usedPercent)
-                                    : quotaAnchor.usedPercent
-                                patched.currentUsedPercent = projectedNow
-                                patched.currentRemainingPercent = max(0, 100 - projectedNow)
-                                patched.resetAt = quotaAnchor.resetAt
-                                patched.timeUntilReset = quotaAnchor.resetAt?.timeIntervalSince(now)
-                                patched.projectedUsedAtReset = cp.projectedUsedAtReset
-                                patched.projectedRemainingAtReset = max(0, 100 - cp.projectedUsedAtReset)
-                                patched.burnRatePercentPerHour = patched.timeUntilReset.flatMap { duration in
-                                    duration > 0 ? (cp.projectedUsedAtReset - projectedNow) / (duration / 3600) : nil
-                                }
-                                patched.projectedCurve = cp.projectedCurve   // daily-rhythm forecast line
-                                patched.hasUsualPatternHistory = true
-                                patched.baselineEvidenceStart = cp.quotaEvidenceStart
-                                patched.baselineEvidenceEnd = cp.quotaEvidenceEnd
-                                patched.runOutAt = ForecastEngine.runOut(on: cp.projectedCurve)
-                                patched.limitBeforeReset = patched.runOutAt != nil
-                                patched.estimatedTimeToLimit = patched.runOutAt?.timeIntervalSince(now)
-                                patched.humanSummary = cp.quotaEvidenceStart != nil
-                                    ? "From your recent quota usage: ~\(NumberFormatting.percent(cp.projectedUsedAtReset)) used at reset (est.)."
-                                    : "From your usage history: ~\(NumberFormatting.percent(cp.projectedUsedAtReset)) used at reset (est.)."
-                                // Full quota cycles provide model-neutral evidence;
-                                // otherwise retain confidence from the token history.
-                                patched.confidence = cp.quotaHistoryDays >= 7 ? .high
-                                    : (cp.quotaEvidenceStart != nil ? .medium
-                                        : (cp.activeDays >= 5 ? .high
-                                            : (cp.activeDays >= 3 ? .medium : patched.confidence)))
-                                // A genuinely pooled team seat (no per-user tier)
-                                // can't be forecast reliably, so cap its confidence.
-                                // Team seats WITH a per-user tier expose real
-                                // individual usage and keep full confidence.
-                                if provider == .claude, !ClaudeOAuthUsage.forecastsReliable,
-                                   patched.confidence == .high { patched.confidence = .medium }
-                            }
-                        }
-                        // Gentle weekly thresholds for ALL bases: amber only when the
-                        // projection lands within ~5% of the cap, so the bar stays
-                        // green with plenty left and changes colour with the basis.
-                        let projected = patched.projectedUsedAtReset ?? patched.currentUsedPercent
-                        if result.status != .limited && result.status != .noData {
-                            patched.status = ForecastEngine.weeklyStatus(
-                                projectedUsed: projected, currentUsed: patched.currentUsedPercent)
-                        }
-                        newForecasts[patched.id] = patched
-                        if !scopedAlongsideAggregate { longWindow = patched }
                     }
                 }
-                if let usual = newForecasts[result.id] {
-                    let selected = ForecastEngine.conservative(usual, snapshots: series, now: now)
-                    newForecasts[result.id] = selected
-                    if longWindow?.id == selected.id || window == .monthly { longWindow = selected }
+                if let cp = selection.calibration, let anchor = selection.anchor {
+                    newCalibrated[provider] = cp
+                    if cp.quotaEvidenceStart == nil {
+                        ForecastCalibration.observe(key: calKey, resetAt: anchor.resetAt,
+                                                    currentUsed: anchor.usedPercent, predictedFinalUsed: cp.projectedUsedAtReset)
+                    } else {
+                        ForecastCalibration.discardTracking(calKey)
+                    }
                 }
             }
 

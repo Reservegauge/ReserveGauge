@@ -72,8 +72,10 @@ enum BurnRateCalculator {
         let inWindow = series.filter { $0.timestamp >= windowStart }
         guard let earliest = inWindow.first, inWindow.count >= 2 else { return nil }
 
-        let hours = latest.timestamp.timeIntervalSince(earliest.timestamp) / 3600
-        guard hours > 0.01 else { return nil }
+        // A single rounded quota tick over a few minutes exaggerates the hourly pace.
+        let span = latest.timestamp.timeIntervalSince(earliest.timestamp)
+        guard span >= 15 * 60 else { return nil }
+        let hours = span / 3600
 
         let delta = latest.usedPercent - earliest.usedPercent
         return BurnRate(percentPerHour: delta / hours,

@@ -88,3 +88,17 @@ enum RecentQuotaForecast {
         return true
     }
 }
+
+extension CalibratedProjection {
+    init(_ quotaPattern: RecentQuotaProjection, activeDays: Int) {
+        self.init(
+            projectedUsedAtReset: quotaPattern.projectedUsedAtReset,
+            activeDays: activeDays,
+            usageAheadOfUsual: quotaPattern.usageAheadOfUsual,
+            projectedCurve: quotaPattern.projectedCurve,
+            quotaEvidenceStart: quotaPattern.evidenceStart,
+            quotaEvidenceEnd: quotaPattern.evidenceEnd,
+            quotaHistoryDays: quotaPattern.observedDays
+        )
+    }
+}
