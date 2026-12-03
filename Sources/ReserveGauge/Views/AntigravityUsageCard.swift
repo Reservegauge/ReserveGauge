@@ -23,7 +23,7 @@ struct AntigravityUsageCard: View {
                             Divider().overlay(Theme.divider)
                         }
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(group.name)
+                            Text(group.displayName)
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(Theme.textPrimary)
                                 .accessibilityAddTraits(.isHeader)

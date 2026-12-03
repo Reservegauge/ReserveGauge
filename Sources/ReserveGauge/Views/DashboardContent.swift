@@ -43,7 +43,10 @@ struct DashboardContent: View {
                 if let provider = item.forecastProvider {
                     ProviderSummaryCard(provider: provider)
                 } else if item == .antigravity {
-                    AntigravityUsageCard(usage: state.antigravityUsage, showRemaining: state.settings.showRemaining)
+                    AntigravityUsageCard(
+                        usage: state.antigravityUsage.forDashboard(
+                            showPartnerModels: state.settings.showAntigravityPartnerModels),
+                        showRemaining: state.settings.showRemaining)
                 }
             }
         }

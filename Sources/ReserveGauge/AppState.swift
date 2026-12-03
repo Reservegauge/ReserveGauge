@@ -334,7 +334,7 @@ final class AppState: ObservableObject {
     func refreshConnections() {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             var result: [Provider: ProviderConnection] = [:]
-            for p in Provider.allCases { result[p] = AppState.probeConnection(p) }
+            for p in Provider.supported { result[p] = AppState.probeConnection(p) }
             DispatchQueue.main.async {
                 guard let self else { return }
                 if self.providerConnections != result { self.providerConnections = result }
@@ -547,6 +547,11 @@ final class AppState: ObservableObject {
         if settings.focusedProvider == .codex, settings.focusedWindow == .fiveHour,
            forecast(.codex, .fiveHour) == nil, let long = longForecast(.codex) ?? forecast(.codex, .monthly) {
             self.settings.focusedWindow = long.windowKind
+        }
+        // A chart focused on Grok's former window follows the one it reports now.
+        if settings.focusedProvider == .grok, forecast(.grok, settings.focusedWindow) == nil,
+           let current = longForecast(.grok) ?? forecast(.grok, .monthly) {
+            self.settings.focusedWindow = current.windowKind
         }
         if settings.focusedProvider == .claude, settings.focusedWindow == .fiveHour,
            forecast(.claude, .fiveHour) == nil,
@@ -906,6 +911,12 @@ final class AppState: ObservableObject {
         for s in snaps where s.provider == provider {
             if !seen.contains(s.windowKind) { seen.append(s.windowKind) }
         }
+        // Grok reports one window. Older rows of another kind stay in history but
+        // must not sit beside it as a second, stale quota.
+        if provider == .grok,
+           let latest = snaps.filter({ $0.provider == .grok }).max(by: { $0.timestamp < $1.timestamp }) {
+            return [latest.windowKind]
+        }
         // Stable order: 5h first, then long windows.
         return seen.sorted { lhs, rhs in order(lhs) < order(rhs) }
     }
@@ -965,7 +976,24 @@ final class AppState: ObservableObject {
         return statuses.max { $0.severity < $1.severity } ?? .noData
     }
 
-    /// Provider+window pairs available for the chart focus picker.
+    var dashboardForecastProviders: [Provider] {
+        settings.dashboardProviders.compactMap(\.forecastProvider)
+    }
+
+    /// Resolve the visible focus without overwriting a manual choice hidden by Display settings.
+    var dashboardForecastFocus: (provider: Provider, window: WindowKind)? {
+        let providers = dashboardForecastProviders
+        guard let first = providers.first else { return nil }
+        let series = availableSeries
+        let chosen = settings.focusedProvider
+        if !providers.contains(chosen), settings.focusAuto, let urgent = mostUrgentSeries() {
+            return urgent
+        }
+        let provider = providers.contains(chosen) ? chosen
+            : providers.first { candidate in series.contains { $0.0 == candidate } } ?? first
+        return (provider, preferredForecastWindow(series.filter { $0.0 == provider }.map { $0.1 }))
+    }
+
     /// The window most worth watching right now: anything already limited, then
     /// whatever runs out soonest before reset, then worst status / least left.
     /// Returns nil when nothing is noteworthy (keeps the current focus).
@@ -985,10 +1013,14 @@ final class AppState: ObservableObject {
         return (best.0, best.1)
     }
 
+    /// Quota windows offered by the dashboard's focus picker.
     var availableSeries: [(Provider, WindowKind)] {
+        let visible = Set(dashboardForecastProviders)
         var seen = Set<String>()
         var out: [(Provider, WindowKind)] = []
-        for s in workingSnapshots.sorted(by: { AppState.order($0.windowKind) < AppState.order($1.windowKind) }) {
+        let grok = AppState.distinctWindows(for: .grok, in: workingSnapshots)
+        for s in workingSnapshots.sorted(by: { AppState.order($0.windowKind) < AppState.order($1.windowKind) })
+        where visible.contains(s.provider) && (s.provider != .grok || grok.contains(s.windowKind)) {
             let key = "\(s.provider.rawValue)-\(s.windowKind.rawValue)"
             if seen.insert(key).inserted { out.append((s.provider, s.windowKind)) }
         }
@@ -1024,18 +1056,20 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Switch the focused provider for the detail chart, keeping the current
-    /// window if that provider has it, else its weekly/first available window.
+    private func preferredForecastWindow(_ windows: [WindowKind]) -> WindowKind {
+        let preferred = settings.focusedWindow
+        if windows.contains(preferred) { return preferred }
+        return windows.first { $0 == .sevenDay || $0 == .weekly } ?? windows.first ?? preferred
+    }
+
+    /// Switch the dashboard's focused provider and use its actual quota window.
     func setFocusedProvider(_ p: Provider) {
-        guard settings.enabledProviders.contains(p) else { return }
-        settings.focusAuto = false   // manual switch pins the focus
-        guard settings.focusedProvider != p else { return }
-        let windows = availableSeries.filter { $0.0 == p }.map { $0.1 }
-        settings.focusedProvider = p
-        if !windows.contains(settings.focusedWindow) {
-            settings.focusedWindow = windows.first { $0 == .sevenDay || $0 == .weekly }
-                ?? windows.first ?? settings.focusedWindow
-        }
+        guard dashboardForecastProviders.contains(p) else { return }
+        var updated = settings
+        updated.focusAuto = false
+        updated.focusedProvider = p
+        updated.focusedWindow = preferredForecastWindow(availableSeries.filter { $0.0 == p }.map { $0.1 })
+        settings = updated
     }
 
     func setBasis(_ basis: ForecastBasis) {

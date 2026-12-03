@@ -7,6 +7,9 @@ enum Provider: String, Codable, CaseIterable, Identifiable, Hashable {
     case grok
     case copilot
 
+    /// Providers offered to new and existing accounts. Older Copilot readings remain decodable.
+    static let supported: [Provider] = [.codex, .claude, .grok]
+
     var id: String { rawValue }
 
     var displayName: String {
@@ -43,7 +46,7 @@ enum Provider: String, Codable, CaseIterable, Identifiable, Hashable {
         switch self {
         case .codex: return "Live from the Codex app-server."
         case .claude: return "Quota syncs from your Claude account (and the terminal status line); usage and cost track continuously from transcripts."
-        case .grok: return "Monthly credits from your grok.com account."
+        case .grok: return "Weekly or monthly credits from your grok.com account."
         case .copilot: return "Monthly premium requests from your GitHub Copilot account."
         }
     }

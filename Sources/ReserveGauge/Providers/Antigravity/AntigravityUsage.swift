@@ -9,6 +9,14 @@ enum AntigravityUsage: Equatable, Sendable {
         let name: String
         let buckets: [Bucket]
         var id: String { name }
+
+        fileprivate var isPartnerModels: Bool {
+            name.caseInsensitiveCompare("Claude and GPT models") == .orderedSame
+        }
+
+        var displayName: String {
+            isPartnerModels ? "Claude and GPT in Antigravity" : name
+        }
     }
 
     struct Bucket: Equatable, Identifiable, Sendable {
@@ -77,6 +85,12 @@ enum AntigravityUsage: Equatable, Sendable {
             if !buckets.isEmpty { groups.append(Group(name: name, buckets: buckets)) }
         }
         return groups.isEmpty ? .unavailable("Antigravity reported no quota for this account.") : .current(groups)
+    }
+
+    func forDashboard(showPartnerModels: Bool) -> Self {
+        guard !showPartnerModels, case .current(let groups) = self else { return self }
+        let visible = groups.filter { !$0.isPartnerModels }
+        return visible.isEmpty ? .unavailable("No quota reported for visible model groups.") : .current(visible)
     }
 
     /// The least remaining active allowance across groups for the requested

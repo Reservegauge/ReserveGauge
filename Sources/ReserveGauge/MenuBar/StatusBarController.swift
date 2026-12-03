@@ -37,6 +37,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
         img.lockFocus(); img.unlockFocus()   // once, at startup — not per frame
         return img
     }()
+    private var completionPreview: Task<Void, Never>?
     private var claudeOrb: ToolActivity = .idle
     private var codexOrb: ToolActivity = .idle
     private var claudeCount: Int = 0
@@ -157,18 +158,18 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
         // centres the SF Symbol in the same canvas the orbs use, active shows the
         // two-slot composite. With the feature off, use the compact symbol.
         if !state.settings.activityOrbEnabled {
+            completionPreview?.cancel()
+            completionPreview = nil
             orb?.stopAll()
             orb?.container.isHidden = true
             button.image = symbolImage(for: status)
             return
         }
 
-        if claudeOrb == .idle && codexOrb == .idle {
-            // Nothing running: keep showing the status glyph rather than two dim
-            // placeholder rings, as before.
+        if claudeOrb != .working && codexOrb != .working {
             orb?.stopAll()
             orb?.container.isHidden = true
-            button.image = idleIconImage(for: status)
+            button.image = idleIconImage(for: status, showCompletion: completionPreview != nil)
             return
         }
 
@@ -176,7 +177,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
         orb.container.isHidden = false
         button.image = orbSpacerImage
         orb.reposition(in: button)
-        orb.apply(states: [claudeOrb, codexOrb], counts: [claudeCount, codexCount])
+        let running: [ToolActivity] = [claudeOrb, codexOrb].map { $0 == .working ? .working : .idle }
+        orb.apply(states: running, counts: [claudeCount, codexCount])
     }
 
     private func existingOrb(for button: NSButton) -> ActivityOrb {
@@ -188,6 +190,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
         return o
     }
 
+    private var displayedMarks: [MenuBarQuotaReading]?
+
     /// The title and tooltip. Assigning `title` re-measures the button and
     /// renegotiates the status item's width with WindowServer, so it is written
     /// only when the text actually changed — and never from the orb's per-frame
@@ -195,11 +199,27 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
     /// agent was working.
     private func updateText() {
         guard let button = statusItem.button else { return }
-        let title = MenuBarTitleBuilder.title(state: state)
-        let newTitle = title.isEmpty ? "" : " " + title
-        if button.title != newTitle {
-            button.title = newTitle
-            orb?.reposition(in: button)
+        if state.settings.menuBarDisplayMode == .providerMarks {
+            let readings = MenuBarTitleBuilder.quotaReadings(state: state)
+            if displayedMarks != readings {
+                displayedMarks = readings
+                button.attributedTitle = MenuBarMarks.title(readings)
+                orb?.reposition(in: button)
+            }
+            let spoken = MenuBarMarks.accessibilityLabel(readings, showRemaining: state.settings.showRemaining)
+            button.setAccessibilityLabel(spoken.isEmpty ? "ReserveGauge, awaiting quota" : "ReserveGauge, \(spoken)")
+        } else {
+            if displayedMarks != nil {
+                displayedMarks = nil
+                button.setAccessibilityLabel(nil)
+                button.attributedTitle = NSAttributedString()
+            }
+            let title = MenuBarTitleBuilder.title(state: state)
+            let newTitle = title.isEmpty ? "" : " " + title
+            if button.title != newTitle {
+                button.title = newTitle
+                orb?.reposition(in: button)
+            }
         }
         let tip = "ReserveGauge — \(MenuBarTitleBuilder.status(state: state).pillLabel)  (⌥⌘G)"
         if button.toolTip != tip { button.toolTip = tip }
@@ -217,11 +237,15 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
 
     /// The SF Symbol centred in the same fixed canvas the orb composite uses, so
     /// turning agents on/off doesn't change the menu-bar item width.
-    private func idleIconImage(for status: ForecastStatus) -> NSImage {
+    private func idleIconImage(for status: ForecastStatus, showCompletion: Bool) -> NSImage {
         let size = NSSize(width: 36, height: 18)
         let image = NSImage(size: size)
         image.lockFocus()
-        if let sym = symbolImage(for: status) {
+        let symbol = showCompletion && status != .limited
+            ? NSImage(systemSymbolName: "checkmark", accessibilityDescription: "Agent finished")?
+                .withSymbolConfiguration(.init(pointSize: 14, weight: .medium))
+            : symbolImage(for: status)
+        if let sym = symbol {
             let s = sym.size
             sym.draw(at: NSPoint(x: (size.width - s.width) / 2, y: (size.height - s.height) / 2),
                      from: .zero, operation: .sourceOver, fraction: 1)
@@ -234,6 +258,20 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
     // MARK: - Activity orb
 
     private func applyActivityState(claude: ToolActivity, codex: ToolActivity, claudeN: Int, codexN: Int) {
+        let finished = (claudeOrb == .working && claude == .done) || (codexOrb == .working && codex == .done)
+        let started = (claudeOrb != .working && claude == .working) || (codexOrb != .working && codex == .working)
+        if started || finished {
+            completionPreview?.cancel()
+            completionPreview = nil
+        }
+        if finished && state.settings.activityOrbEnabled {
+            completionPreview = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: 3_000_000_000) }
+                catch { return }
+                self?.completionPreview = nil
+                self?.updateIcon()
+            }
+        }
         claudeOrb = claude
         codexOrb = codex
         claudeCount = claudeN

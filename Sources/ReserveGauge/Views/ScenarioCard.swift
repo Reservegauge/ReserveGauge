@@ -4,15 +4,16 @@ import SwiftUI
 struct ScenarioCard: View {
     @EnvironmentObject var state: AppState
 
-    private var provider: Provider { state.settings.focusedProvider }
-    private var window: WindowKind { state.settings.focusedWindow }
-    private var scenarios: [ScenarioResult] { state.scenarios(provider, window: window) }
-    private var scope: String {
-        (window == .sevenDay || window == .weekly || window == .monthly) ? "this week" : window.displayName
+    var body: some View {
+        if let focus = state.dashboardForecastFocus {
+            scenarioRow(state.scenarios(focus.provider, window: focus.window), window: focus.window)
+        }
     }
 
-    var body: some View {
+    @ViewBuilder
+    private func scenarioRow(_ scenarios: [ScenarioResult], window: WindowKind) -> some View {
         if !scenarios.isEmpty {
+            let scope = window == .sevenDay || window == .weekly || window == .monthly ? "this week" : window.displayName
             VStack(alignment: .leading, spacing: 6) {
                 Text("What-ifs · \(scope)")
                     .font(.system(size: 11, weight: .semibold))

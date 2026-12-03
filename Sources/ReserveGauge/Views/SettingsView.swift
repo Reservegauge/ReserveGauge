@@ -65,7 +65,6 @@ struct SettingsView: View {
             Toggle("Codex", isOn: binding(for: .codex))
             Toggle("Claude Code", isOn: binding(for: .claude))
             Toggle("Grok", isOn: binding(for: .grok))
-            Toggle("GitHub Copilot", isOn: binding(for: .copilot))
             Toggle("Google Antigravity", isOn: $state.settings.showAntigravityUsage)
 
             Divider().overlay(Theme.divider).padding(.vertical, 2)
@@ -106,6 +105,12 @@ struct SettingsView: View {
                     }
                 }
                 .padding(.vertical, 3)
+            }
+
+            if settings.dashboardProviders.contains(.antigravity) {
+                Toggle("Show Claude and GPT in the Antigravity card",
+                       isOn: $state.settings.showAntigravityPartnerModels)
+                    .help("Controls the dashboard card. The menu bar still uses the lowest active quota.")
             }
 
             Divider().overlay(Theme.divider)
@@ -180,28 +185,51 @@ struct SettingsView: View {
         let mode = state.settings.menuBarDisplayMode
         let menuStatus = MenuBarTitleBuilder.status(state: state)
         let preview = MenuBarTitleBuilder.presentation(state: state)
+        let readings = mode == .providerMarks ? MenuBarTitleBuilder.quotaReadings(state: state) : []
+        let spoken = MenuBarMarks.accessibilityLabel(readings, showRemaining: state.settings.showRemaining)
+        let label = Text("Menu bar preview")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(Theme.textSecondary)
+        let chip = HStack(spacing: 4) {
+            Image(systemName: MenuBarTitleBuilder.symbol(for: menuStatus))
+            if mode == .providerMarks {
+                if !readings.isEmpty { MenuBarMarkTitle(readings: readings).colorScheme(.dark) }
+            } else if !preview.title.isEmpty {
+                Text(preview.title).font(.system(size: 12, weight: .medium).monospacedDigit())
+            }
+        }
+        .foregroundStyle(Theme.textPrimary)
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 6))
+
         return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Text("Menu bar preview")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Theme.textSecondary)
-                Spacer()
-                HStack(spacing: 4) {
-                    Image(systemName: MenuBarTitleBuilder.symbol(for: menuStatus))
-                    if !preview.title.isEmpty {
-                        Text(preview.title).font(.system(size: 12, weight: .medium).monospacedDigit())
+            Group {
+                if mode == .providerMarks {
+                    VStack(alignment: .leading, spacing: 6) {
+                        label
+                        chip
+                    }
+                } else {
+                    HStack(spacing: 6) {
+                        label
+                        Spacer()
+                        chip
                     }
                 }
-                .foregroundStyle(Theme.textPrimary)
-                .padding(.horizontal, 8).padding(.vertical, 4)
-                .background(Theme.card, in: RoundedRectangle(cornerRadius: 6))
             }
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(mode.showsText ? "Menu bar preview, \(preview.title)" : "Menu bar preview, icon only")
+            .accessibilityLabel(mode == .providerMarks
+                ? (spoken.isEmpty ? "Menu bar preview, awaiting quota" : "Menu bar preview, \(spoken)")
+                : (mode.showsText ? "Menu bar preview, \(preview.title)" : "Menu bar preview, icon only"))
             .accessibilityAddTraits(.isStaticText)
 
-            if preview.title.hasPrefix("AI ") {
-                Text(["AI = ReserveGauge", preview.providerKey].compactMap { $0 }.joined(separator: " · "))
+            if mode == .providerMarks, !readings.isEmpty {
+                Text(readings.map { $0.provider.name }.joined(separator: " · "))
+                    .font(.system(size: 10))
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if mode != .providerMarks, let key = preview.providerKey {
+                Text(preview.title.hasPrefix("AI ") ? "AI = ReserveGauge · \(key)" : key)
                     .font(.system(size: 10))
                     .foregroundStyle(Theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -222,7 +250,7 @@ struct SettingsView: View {
             .foregroundStyle(Theme.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
 
-        if [.minimal, .compact, .auto].contains(mode) {
+        if [.minimal, .compact, .providerMarks, .auto].contains(mode) {
             Picker("Menu bar window", selection: $state.settings.menuBarWindow) {
                 Text("5-hour").tag(WindowKind.fiveHour)
                 Text("Weekly").tag(WindowKind.sevenDay)
@@ -355,8 +383,9 @@ struct SettingsView: View {
                                  "Left dot, blue — Claude Code is working")
                     orbLegendRow(Color(red: 0xff/255, green: 0x9f/255, blue: 0x0a/255),
                                  "Right dot, amber — Codex is working")
-                    orbLegendRow(Color(red: 0x34/255, green: 0xc7/255, blue: 0x59/255),
-                                 "Green: finished. Stays green until the next task.")
+                    Label("A tick briefly shows when work finishes.", systemImage: "checkmark")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Theme.textSecondary)
                 }
                 .padding(.top, 2)
                 Text("Turning this on adds lightweight hooks to Claude Code and Codex so the app can tell when they start and finish. Turning it off removes them again.")

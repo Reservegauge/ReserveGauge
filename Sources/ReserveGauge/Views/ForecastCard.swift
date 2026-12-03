@@ -3,10 +3,20 @@ import SwiftUI
 /// Main forecast section: focus picker, summary lines, and the range chart.
 struct ForecastCard: View {
     @EnvironmentObject var state: AppState
+
+    var body: some View {
+        if let focus = state.dashboardForecastFocus {
+            ForecastCardContent(provider: focus.provider, window: focus.window)
+        }
+    }
+}
+
+private struct ForecastCardContent: View {
+    @EnvironmentObject var state: AppState
     @Namespace private var provNS
 
-    private var provider: Provider { state.settings.focusedProvider }
-    private var window: WindowKind { state.settings.focusedWindow }
+    let provider: Provider
+    let window: WindowKind
     private var forecast: ForecastResult? { state.forecast(provider, window) }
     private var series: [UsageSnapshot] { state.series(provider, window) }
     private var pace: PaceResult? {
@@ -14,12 +24,7 @@ struct ForecastCard: View {
     }
     private var isLongWindow: Bool { window == .sevenDay || window == .weekly || window == .monthly }
 
-    /// Providers that currently have a forecast, for the chart's provider tabs.
-    private var tabProviders: [Provider] {
-        state.sortedEnabledProviders.filter {
-            state.primaryForecast($0) != nil || state.longForecast($0) != nil
-        }
-    }
+    private var tabProviders: [Provider] { state.dashboardForecastProviders }
 
     var body: some View {
         Card {
@@ -27,20 +32,19 @@ struct ForecastCard: View {
                 if tabProviders.count > 1 { providerTabs }
                 headerRow
                 summaryLines
-                if forecast?.isInactiveWindow != true {
+                if let forecast, !forecast.isInactiveWindow {
                     RangeChartView(series: series, forecast: forecast, pace: pace, showIdealPace: isLongWindow, showRemaining: state.settings.showRemaining)
                         .equatable()
                 }
-                ForecastControlView()
-                // Inline definition of the selected basis (tooltips don't show in a
-                // popover). Fixed height + in-place text update so tapping a segment
-                // never reflows/resizes the card (which felt laggy).
-                Text(state.settings.forecastBasis.detail)
-                    .font(.system(size: 10))
-                    .foregroundStyle(Theme.textTertiary)
-                    .lineLimit(2)
-                    .frame(height: 26, alignment: .top)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                if forecast != nil {
+                    ForecastControlView()
+                    Text(state.settings.forecastBasis.detail)
+                        .font(.system(size: 10))
+                        .foregroundStyle(Theme.textTertiary)
+                        .lineLimit(2)
+                        .frame(height: 26, alignment: .top)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 if provider == .claude, ClaudeOAuthUsage.isPooledAccount {
                     Text(ClaudeOAuthUsage.forecastsReliable
                          ? "Team plan: forecasting your personal Code allocation\(ClaudeOAuthUsage.personalTierLabel.map { " (\($0))" } ?? ""). A shared org pool, if any, isn't visible to the app."
@@ -54,12 +58,11 @@ struct ForecastCard: View {
         }
     }
 
-    /// Codex / Claude segmented switch for the detail chart (glass pill that
-    /// springs between providers, matching the basis control).
+    /// Segmented switch using the same dashboard visibility as the chart and focus menu.
     private var providerTabs: some View {
         HStack(spacing: 2) {
             ForEach(tabProviders, id: \.self) { p in
-                let selected = state.settings.focusedProvider == p
+                let selected = provider == p
                 Button {
                     withAnimation(.spring(response: 0.22, dampingFraction: 0.8)) {
                         state.setFocusedProvider(p)
@@ -79,6 +82,7 @@ struct ForecastCard: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(PressableButtonStyle())
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
         .padding(3)
@@ -87,11 +91,11 @@ struct ForecastCard: View {
 
     private var headerRow: some View {
         HStack {
-            Text("\(provider.displayName) \(window.longName)")
+            Text(forecast == nil ? provider.displayName : "\(provider.displayName) \(window.longName)")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Theme.textPrimary)
             Spacer()
-            focusPicker
+            if !state.availableSeries.isEmpty { focusPicker }
         }
     }
 
@@ -191,7 +195,7 @@ struct ForecastCard: View {
                 .padding(.top, 1)
             }
         } else {
-            Text("No data for this window yet.")
+            Text(state.quotaUnavailableReasons[provider] ?? "Waiting for quota readings.")
                 .font(.system(size: 11))
                 .foregroundStyle(Theme.textSecondary)
         }

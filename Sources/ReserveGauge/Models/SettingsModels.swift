@@ -5,6 +5,7 @@ enum MenuBarDisplayMode: String, Codable, CaseIterable, Identifiable {
     case iconOnly
     case auto
     case compact
+    case providerMarks
     case forecast
     case providerFocus
     case minimal
@@ -16,6 +17,7 @@ enum MenuBarDisplayMode: String, Codable, CaseIterable, Identifiable {
         case .iconOnly: return "Icon only"
         case .auto: return "Auto"
         case .compact: return "Selected providers"
+        case .providerMarks: return "Provider marks"
         case .forecast: return "Status word"
         case .providerFocus: return "Focused provider"
         case .minimal: return "Minimal numbers"
@@ -27,9 +29,10 @@ enum MenuBarDisplayMode: String, Codable, CaseIterable, Identifiable {
         case .iconOnly: return "Just the gauge icon, no text. Narrowest."
         case .auto: return "Percentages when healthy, switches to a status word when at risk."
         case .compact: return "Shows a labelled quota percentage for each provider with readings."
+        case .providerMarks: return "Shows each provider’s mark beside its quota percentage."
         case .forecast: return "A status word for the worst provider: Safe / Watch / Risky, or “1h left”."
         case .providerFocus: return "Shows one provider’s five-hour and weekly readings when available."
-        case .minimal: return "Shows quota figures separated by slashes, in the order listed in the preview."
+        case .minimal: return "Shows quota figures in the order listed in the preview."
         }
     }
 
@@ -76,6 +79,7 @@ struct NotificationThresholds: Codable, Hashable {
 struct AppSettings: Codable, Hashable {
     var enabledProviders: Set<Provider> = [.codex, .claude]
     var showAntigravityUsage = false
+    var showAntigravityPartnerModels = false
     var hiddenDashboardProviders: Set<DisplayProvider> = []
     var hiddenDashboardSections: Set<DashboardSection> = []
     var hiddenMenuBarProviders: Set<DisplayProvider> = [.antigravity]
@@ -193,8 +197,9 @@ struct AppSettings: Codable, Hashable {
         func g<T: Decodable>(_ k: CodingKeys, _ fallback: T) -> T {
             ((try? c.decodeIfPresent(T.self, forKey: k)) ?? nil) ?? fallback
         }
-        enabledProviders = g(.enabledProviders, def.enabledProviders)
+        enabledProviders = g(.enabledProviders, def.enabledProviders).intersection(Provider.supported)
         showAntigravityUsage = g(.showAntigravityUsage, def.showAntigravityUsage)
+        showAntigravityPartnerModels = g(.showAntigravityPartnerModels, def.showAntigravityPartnerModels)
         hiddenDashboardProviders = g(.hiddenDashboardProviders, def.hiddenDashboardProviders)
         hiddenDashboardSections = g(.hiddenDashboardSections, def.hiddenDashboardSections)
         hiddenMenuBarProviders = g(.hiddenMenuBarProviders, def.hiddenMenuBarProviders)

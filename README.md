@@ -31,7 +31,6 @@ ReserveGauge is free. It sits in the macOS menu bar or the Windows taskbar and r
 | Claude Code | ✓ | ✓ |
 | Grok | ✓ | ✓ |
 | Google Antigravity | ✓ | ✓ |
-| GitHub Copilot | ✓ | |
 
 ## Install on macOS
 
@@ -59,7 +58,7 @@ The taskbar readings stay clear of your app icons. You can choose their size, sp
 
 ## Build the Mac app
 
-The [v1.0.133 source snapshot](https://github.com/Reservegauge/ReserveGauge/tree/v1.0.133-source) matches the app changes in the [signed release](https://github.com/Reservegauge/ReserveGauge/releases/tag/v1.0.133). The public build script creates a separate local app.
+The [v1.0.134 source snapshot](https://github.com/Reservegauge/ReserveGauge/tree/v1.0.134-source) matches the app changes in the [signed release](https://github.com/Reservegauge/ReserveGauge/releases/tag/v1.0.134). The public build script creates a separate local app.
 
 Use macOS with Xcode 26 or later selected in `xcode-select`. SwiftPM uses the Sparkle version pinned in `Package.resolved`.
 

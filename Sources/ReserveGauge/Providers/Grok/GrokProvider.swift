@@ -1,9 +1,9 @@
 import Foundation
 
-/// Live Grok provider. Reads the monthly credit balance from the grok.com
-/// billing endpoint using the token stored by the grok CLI in ~/.grok/auth.json.
-/// Optional and OFF by default. Emits a single monthly snapshot; falls back to
-/// "unavailable" health when no token or auth file is present.
+/// Live Grok provider. Reads the weekly or monthly credit balance from the
+/// grok.com billing endpoint using the token stored by the grok CLI in
+/// ~/.grok/auth.json. Optional and OFF by default. Emits a single snapshot;
+/// falls back to "unavailable" health when no token or auth file is present.
 final class GrokProvider: UsageProvider {
     let provider: Provider = .grok
 
@@ -100,12 +100,13 @@ final class GrokProvider: UsageProvider {
                 case .success(let snapshot):
                     self.schedule.succeeded()
                     let now = Date()
-                    let prev = self.store.latest(provider: .grok, window: .monthly)
+                    let prev = self.store.latest(provider: .grok, window: snapshot.windowKind)
                     let changed = prev.map { !$0.sameContent(as: snapshot) } ?? true
                     let stale = prev.map { snapshot.timestamp.timeIntervalSince($0.timestamp) >= 300 } ?? true
                     if changed || stale { self.store.append(snapshot) }
                     self.cached = [snapshot]
-                    self.health = ProviderHealth(state: .connected, detail: "monthly credits", lastUpdate: now, lastError: nil)
+                    let detail = snapshot.windowKind == .sevenDay ? "weekly credits" : "monthly credits"
+                    self.health = ProviderHealth(state: .connected, detail: detail, lastUpdate: now, lastError: nil)
                     self.onUpdate?([snapshot])
                 case .failure(let error):
                     self.schedule.failed()
@@ -142,12 +143,48 @@ enum GrokBilling {
         return nil
     }
 
-    /// Parse the billing JSON body into a single monthly UsageSnapshot.
+    /// Parse a billing JSON body into a single UsageSnapshot: the credit
+    /// percentage for the current period when there is one, else monthly credits.
     /// Exposed for the self-test; returns nil if the shape is unexpected.
     static func snapshot(from body: Data, now: Date = Date()) -> UsageSnapshot? {
         guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-              let config = json["config"] as? [String: Any],
-              let limit = (config["monthlyLimit"] as? [String: Any])?["val"] as? Double,
+              let config = json["config"] as? [String: Any] else {
+            return nil
+        }
+        return isCreditsReport(config) ? creditsSnapshot(config, now: now) : monthlySnapshot(config, now: now)
+    }
+
+    private static func isCreditsReport(_ config: [String: Any]) -> Bool {
+        config["creditUsagePercent"] != nil
+            || (config["currentPeriod"] as? [String: Any])?["type"] as? String == "USAGE_PERIOD_TYPE_WEEKLY"
+    }
+
+    /// Unified billing accounts have weekly credits and read zero on the monthly fields.
+    private static func creditsSnapshot(_ config: [String: Any], now: Date) -> UsageSnapshot? {
+        guard let percent = config["creditUsagePercent"] as? Double, percent.isFinite, percent >= 0,
+              let period = config["currentPeriod"] as? [String: Any],
+              let start = (period["start"] as? String).flatMap(JSONLines.parseDate),
+              let end = (period["end"] as? String).flatMap(JSONLines.parseDate) else {
+            return nil
+        }
+        let durationMins = end.timeIntervalSince(start) / 60
+        let window = WindowKind.classify(durationMins: durationMins)
+        guard window == .sevenDay || window == .monthly else { return nil }
+        return UsageSnapshot(
+            provider: .grok,
+            timestamp: now,
+            windowKind: window,
+            usedPercent: min(percent, 100),
+            resetAt: end,
+            windowDurationMins: durationMins,
+            limitName: window == .sevenDay ? "Weekly credits" : "Monthly credits",
+            source: "grok.billing",
+            sourceConfidence: .high
+        )
+    }
+
+    private static func monthlySnapshot(_ config: [String: Any], now: Date) -> UsageSnapshot? {
+        guard let limit = (config["monthlyLimit"] as? [String: Any])?["val"] as? Double,
               limit >= 0,
               let used = (config["used"] as? [String: Any])?["val"] as? Double else {
             return nil
@@ -175,8 +212,33 @@ enum GrokBilling {
     }
 
     /// Synchronous fetch (called off the main thread). Never logs the token.
+    /// The credits view is asked first; the plain view only when it answered
+    /// without a usable reading, so an outage cannot look like an empty month.
     static func fetch(token: String) -> Result<UsageSnapshot, FetchError> {
-        var request = URLRequest(url: endpoint)
+        let credits = URL(string: endpoint.absoluteString + "?format=credits")!
+        switch body(from: credits, token: token) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let data):
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let config = json["config"] as? [String: Any], isCreditsReport(config) {
+                guard let snapshot = creditsSnapshot(config, now: Date()) else {
+                    return .failure(FetchError(message: "incomplete credit report"))
+                }
+                return .success(snapshot)
+            }
+        }
+
+        return body(from: endpoint, token: token).flatMap { data in
+            guard let snap = snapshot(from: data) else {
+                return .failure(FetchError(message: "unexpected billing response"))
+            }
+            return .success(snap)
+        }
+    }
+
+    private static func body(from url: URL, token: String) -> Result<Data, FetchError> {
+        var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.timeoutInterval = 20
@@ -202,9 +264,6 @@ enum GrokBilling {
             }
             return .failure(FetchError(message: "HTTP \(status)"))
         }
-        guard let snap = snapshot(from: outData) else {
-            return .failure(FetchError(message: "unexpected billing response"))
-        }
-        return .success(snap)
+        return .success(outData)
     }
 }

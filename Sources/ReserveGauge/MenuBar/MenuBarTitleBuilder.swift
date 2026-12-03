@@ -1,5 +1,11 @@
 import Foundation
 
+struct MenuBarQuotaReading: Identifiable, Equatable {
+    let provider: DisplayProvider
+    let value: String
+    var id: DisplayProvider { provider }
+}
+
 /// Builds the menu bar quota display from its own provider selection.
 @MainActor
 enum MenuBarTitleBuilder {
@@ -35,8 +41,8 @@ enum MenuBarTitleBuilder {
         switch mode {
         case .iconOnly:
             return ("", nil)
-        case .compact, .minimal:
-            return numbers(state, entries, labelled: mode == .compact)
+        case .compact, .providerMarks, .minimal:
+            return numbers(state, entries, labelled: mode != .minimal)
         case .forecast:
             return (outlook(entries), nil)
         case .providerFocus:
@@ -90,22 +96,31 @@ enum MenuBarTitleBuilder {
         }
     }
 
-    private static func numbers(_ state: AppState, _ entries: [Entry], labelled: Bool) -> (String, String?) {
-        let parts = entries.compactMap { entry -> (value: String, key: String)? in
+    static func quotaReadings(state: AppState) -> [MenuBarQuotaReading] {
+        quotaReadings(state, entries(state))
+    }
+
+    private static func quotaReadings(_ state: AppState, _ entries: [Entry]) -> [MenuBarQuotaReading] {
+        entries.compactMap { entry in
             guard let reading = entry.reading(for: state.settings.menuBarWindow) else { return nil }
-            let meter = state.meter(reading.usedPercent)
-            if labelled {
-                let token = entry.provider.forecastProvider?.shortToken ?? "Ag"
-                return ("\(token) \(meter)", "\(token) = \(entry.provider.name)")
-            }
-            return (meter.replacingOccurrences(of: "%", with: ""), entry.provider.name)
+            return MenuBarQuotaReading(provider: entry.provider, value: state.meter(reading.usedPercent))
         }
-        guard !parts.isEmpty else { return ("AI —", nil) }
+    }
+
+    private static func numbers(_ state: AppState, _ entries: [Entry], labelled: Bool) -> (String, String?) {
+        let parts: [(value: String, key: String)] = quotaReadings(state, entries).map { reading in
+            if labelled {
+                let token = reading.provider.forecastProvider?.shortToken ?? "Ag"
+                return ("\(token) \(reading.value)", "\(token) = \(reading.provider.name)")
+            }
+            return (reading.value.replacingOccurrences(of: "%", with: ""), reading.provider.name)
+        }
+        guard !parts.isEmpty else { return (labelled ? "AI —" : "—", nil) }
         if labelled {
             return ("AI  " + parts.map(\.value).joined(separator: " · "), parts.map(\.key).joined(separator: " · "))
         }
         let order = parts.map(\.key).joined(separator: ", ")
-        return ("AI " + parts.map(\.value).joined(separator: "/"), "Quota order is \(order)")
+        return (parts.map(\.value).joined(separator: " · "), "Quota order is \(order)")
     }
 
     private static func focused(_ state: AppState, _ entry: Entry) -> String {

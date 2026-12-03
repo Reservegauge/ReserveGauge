@@ -62,9 +62,6 @@ struct PopoverView: View {
                     .foregroundStyle(Theme.textTertiary)
             }
             Spacer()
-            Text("Forecasts free")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(Theme.accent)
             if Updater.shared.isConfigured {
                 updateControl
             }

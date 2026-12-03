@@ -4,7 +4,7 @@ import SwiftUI
 struct ProviderConnectList: View {
     @EnvironmentObject var state: AppState
     /// Which providers to show. Defaults to all.
-    var providers: [Provider] = Provider.allCases
+    var providers: [Provider] = Provider.supported
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
