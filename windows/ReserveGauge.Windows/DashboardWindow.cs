@@ -18,6 +18,24 @@ public sealed class DashboardWindow : Window
     private readonly Dictionary<string, string> notes = new();
     private readonly Dictionary<string, DateTimeOffset> lastRead = new();
     private bool showingSettings, refreshing;
+    private ForecastFocus? focus;
+
+    private static readonly Lazy<Media.Imaging.BitmapImage> AppIcon = new(() =>
+    {
+        var image = new Media.Imaging.BitmapImage();
+        image.BeginInit();
+        image.StreamSource = typeof(DashboardWindow).Assembly.GetManifestResourceStream("app-icon-256.png");
+        image.CacheOption = Media.Imaging.BitmapCacheOption.OnLoad;
+        image.EndInit();
+        image.Freeze();
+        return image;
+    });
+    // One card for the life of the app, re-added on each render, so it remembers which agents have finished.
+    private readonly AgentsCard agents = new();
+    private static readonly Lazy<UsageLog> UsageLog = new(ReserveGauge.Windows.UsageLog.Default);
+    private UsageSummary? usage;
+    private bool usageReading;
+    private DateTimeOffset usageReadAt = DateTimeOffset.MinValue;
 
     public event EventHandler<string>? TrayTextChanged;
     public event EventHandler? RequestExit;
@@ -47,6 +65,8 @@ public sealed class DashboardWindow : Window
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.Children.Add(new Border { BorderBrush = Theme.Divider, BorderThickness = new Thickness(0, 0, 0, 1), Padding = new Thickness(16, 13, 14, 13), Child = header });
         scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = body };
+        // Reopened, it shows the latest readings (a closed dashboard is not redrawn) from the top, like the Mac popover.
+        IsVisibleChanged += (_, e) => { if (e.NewValue is true) { Render(); scroll.ScrollToTop(); } };
         Grid.SetRow(scroll, 1); root.Children.Add(scroll);
         var footer = BuildFooter(); Grid.SetRow(footer, 2); root.Children.Add(footer);
         var surface = new Border { Child = root };
@@ -85,7 +105,9 @@ public sealed class DashboardWindow : Window
         }
         finally { refreshing = false; }
         // Rebuilding the settings page mid-use would move focus, so only the strip updates there.
-        if (showingSettings) { Publish(); } else { Render(); }
+        // Closed, only the strip and tray need the new readings: rebuilding the page would also rescan this PC's
+        // usage logs every minute. Opening it rebuilds it.
+        if (showingSettings || !IsVisible) { Publish(); } else { Render(); }
     }
 
     private async Task Read(string provider, TimeSpan every, bool force, Func<Task<(List<Snapshot> Snapshots, string Status)>> fetch)
@@ -113,8 +135,19 @@ public sealed class DashboardWindow : Window
 
     private IReadOnlyList<Snapshot> cachedSnapshots = [];
 
-    internal IReadOnlyList<Snapshot> ReadSnapshots() =>
-        cachedSnapshots = SnapshotReader.Read(snapshotsPath, cachedSnapshots);
+    /// <summary>The quota history, reread only when the file has changed: the strip, tray and page all ask for it.</summary>
+    internal IReadOnlyList<Snapshot> ReadSnapshots()
+    {
+        var file = new FileInfo(snapshotsPath);
+        var stamp = file.Exists ? (file.Length, file.LastWriteTimeUtc) : (0L, DateTime.MinValue);
+        if (stamp == snapshotsStamp) { return cachedSnapshots; }
+        var read = SnapshotReader.Read(snapshotsPath, cachedSnapshots);
+        // A busy file hands back the previous readings; leave the stamp so the next call tries again.
+        if (!ReferenceEquals(read, cachedSnapshots)) { snapshotsStamp = stamp; }
+        return cachedSnapshots = read;
+    }
+
+    private (long Length, DateTime Written) snapshotsStamp;
 
     public string CurrentTrayText() => Forecast.TrayText(ReadSnapshots());
 
@@ -140,11 +173,61 @@ public sealed class DashboardWindow : Window
         }
         else
         {
-            var shown = ProviderInfo.All.Where(p => AppSettings.Current.For(p.Key) is { Enabled: true, OnDashboard: true }).ToList();
-            foreach (var provider in shown) { body.Children.Add(ProviderCard(provider, QuotaWindow.For(provider.Key, snapshots), snapshots.Any(s => s.Provider == provider.Key))); }
+            var settings = AppSettings.Current;
+            var shown = ProviderInfo.All.Where(p => settings.For(p.Key) is { Enabled: true, OnDashboard: true }).ToList();
+            // Live agents sit above usage, as on the Mac.
+            if (shown.Count > 0 && settings.Shows("agents")) { agents.Show(shown); body.Children.Add(agents); }
+            var cards = shown.Select(p => (Provider: p, Windows: QuotaWindow.For(p.Key, snapshots))).ToList();
+            foreach (var (provider, windows) in cards) { body.Children.Add(ProviderCard(provider, windows, snapshots.Any(s => s.Provider == provider.Key))); }
+            if (cards.Any(card => card.Windows.Count > 0))
+            {
+                if (settings.Shows("forecast")) { body.Children.Add(ForecastCard.Build(cards, snapshots, focus, Focus)); }
+                // What-ifs follow the window the forecast card shows, as on the Mac.
+                if (settings.Shows("scenarios") && ForecastCard.Pick(cards, focus) is { } pick && Scenarios.Card(pick.Provider.Key, pick.Window) is { } whatIfs) { body.Children.Add(whatIfs); }
+                if (settings.Shows("recommendations") && Sections.RecommendationCard(cards) is { } advice) { body.Children.Add(advice); }
+                if (settings.Shows("extraUsage") && shown.Any(p => p.Key == "claude") && Sections.OverageCard(ProviderFetcher.ClaudeOverage) is { } overage) { body.Children.Add(overage); }
+            }
+            AddUsageCards(shown, settings);
             if (shown.Count == 0) { body.Children.Add(Theme.CardOf(Theme.Label("No providers on the dashboard. Open settings to add one.", 12, Theme.Secondary))); }
         }
         Publish();
+    }
+
+    /// <summary>Trends and Daily usage, from this PC's transcripts. The first scan of a large history takes seconds,
+    /// so it runs off the UI thread and the cards appear when it lands; later scans only read appended lines.</summary>
+    private void AddUsageCards(IReadOnlyList<ProviderInfo> shown, AppSettings settings)
+    {
+        var wantsTrends = settings.Shows("trends");
+        var wantsDaily = settings.Shows("dailyUsage");
+        if (!(wantsTrends || wantsDaily) || !shown.Any(p => p.Key is "claude" or "codex")) { return; }
+        if (usage is { } summary)
+        {
+            if (wantsTrends) { body.Children.Add(UsageCards.Trends(shown, summary)); }
+            if (wantsDaily) { body.Children.Add(UsageCards.Daily(shown, summary)); }
+        }
+        else
+        {
+            body.Children.Add(Theme.CardOf(Theme.Label("Reading this PC's usage logs…", 11, Theme.Tertiary)));
+        }
+        if (usageReading || DateTimeOffset.UtcNow - usageReadAt < TimeSpan.FromMinutes(1)) { return; }
+        usageReading = true;
+        // Render can run in the constructor, before WPF installs its synchronisation context, so land via the Dispatcher.
+        _ = Task.Run(() => UsageLog.Value.Read(DateTimeOffset.Now)).ContinueWith(task => Dispatcher.InvokeAsync(() =>
+        {
+            usageReading = false;
+            usageReadAt = DateTimeOffset.UtcNow;
+            if (task.IsCompletedSuccessfully) { usage = task.Result; }
+            if (!showingSettings && IsVisible) { var offset = scroll.VerticalOffset; Render(); scroll.ScrollToVerticalOffset(offset); }
+        }), TaskScheduler.Default);
+    }
+
+    /// <summary>Pins the forecast card to a window, or back to auto with null, keeping the scroll position.</summary>
+    private void Focus(ForecastFocus? chosen)
+    {
+        focus = chosen;
+        var offset = scroll.VerticalOffset;
+        Render();
+        scroll.ScrollToVerticalOffset(offset);
     }
 
     private void SettingsChanged(bool providerSwitchedOn)
@@ -173,8 +256,9 @@ public sealed class DashboardWindow : Window
         }
         else
         {
-            title.Children.Add(new TextBlock { Text = "", FontFamily = Theme.Icons, FontSize = 16, Foreground = Theme.Accent, Margin = new Thickness(0, 0, 9, 0), VerticalAlignment = VerticalAlignment.Center });
-            var name = Theme.Label("ReserveGauge", 15, Theme.Text, bold: true);
+            // The app icon beside the name, as the Mac header now shows it.
+            title.Children.Add(new System.Windows.Controls.Image { Source = AppIcon.Value, Width = 26, Height = 26, Margin = new Thickness(0, 0, 9, 0), VerticalAlignment = VerticalAlignment.Center });
+            var name = Theme.Label("ReserveGauge", 16, Theme.Text, bold: true);
             // Room below the baseline, or the layout trims the descender at 150% scaling.
             name.Padding = new Thickness(0, 0, 0, 2);
             title.Children.Add(name);
@@ -206,14 +290,20 @@ public sealed class DashboardWindow : Window
         DockPanel.SetDock(pill, Dock.Right);
         top.Children.Add(pill);
         var name = new StackPanel();
-        name.Children.Add(Theme.Label(provider.Name, 13, Theme.Text, bold: true));
+        var titled = new StackPanel { Orientation = Orientation.Horizontal };
+        var mark = Logos.For(provider.Key, light: false);
+        mark.Margin = new Thickness(0, 0, 7, 0);
+        titled.Children.Add(mark);
+        titled.Children.Add(Theme.Label(provider.Name, 13, Theme.Text, bold: true));
+        name.Children.Add(titled);
         if (windows.Count > 0)
         {
             var newest = windows.Max(w => w.Latest.Timestamp);
-            var live = DateTimeOffset.UtcNow - newest < TimeSpan.FromMinutes(provider.Key == "grok" ? 40 : 12);
-            var fresh = new StackPanel { Orientation = Orientation.Horizontal };
-            fresh.Children.Add(Dot(live ? Theme.Safe : Theme.Tertiary, 5));
-            fresh.Children.Add(Theme.Label($"{(live ? "live" : $"last read {newest.ToLocalTime():ddd HH:mm}")} · {provider.Source}", 10, Theme.Tertiary));
+            var age = DateTimeOffset.UtcNow - newest;
+            var live = age < TimeSpan.FromMinutes(provider.Key == "grok" ? 40 : 12);
+            // As the Mac's reading label: green "live" or "as of 2h 5m ago", then the source, under the name past the mark.
+            var fresh = Theme.Label($"{(live ? "live" : $"as of {Forecast.Span(age)} ago")} · {provider.Source}", 9.5, live ? Theme.Safe : Theme.Tertiary);
+            fresh.Margin = new Thickness(Logos.Size + 7, 1, 0, 0);
             name.Children.Add(fresh);
         }
         top.Children.Add(name);
@@ -223,7 +313,7 @@ public sealed class DashboardWindow : Window
         else if (windows.Count == 0) { panel.Children.Add(Spaced(Theme.Label(hasHistory ? "Awaiting quota refresh." : "Waiting for first reading.", 11, Theme.Secondary), 8)); }
         var idle = windows.MaxBy(w => w.Latest.Timestamp)?.Latest.IdleWindows ?? [];
         foreach (var minutes in idle.Where(m => m < 1_440)) { AddIdleWindow(panel, minutes); }
-        foreach (var window in windows) { AddWindow(panel, window); }
+        foreach (var window in windows) { AddWindow(panel, window, provider); }
         foreach (var minutes in idle.Where(m => m >= 1_440)) { AddIdleWindow(panel, minutes); }
         return Theme.CardOf(panel);
     }
@@ -238,78 +328,116 @@ public sealed class DashboardWindow : Window
         panel.Children.Add(line);
     }
 
-    private static void AddWindow(StackPanel panel, QuotaWindow window)
+    private static void AddWindow(StackPanel panel, QuotaWindow window, ProviderInfo provider)
     {
         var settings = AppSettings.Current;
         var (latest, forecast) = window;
         var colour = Colour(forecast.Status == PaceStatus.NoData ? PaceStatus.Safe : forecast.Status);
+        // Bars wear the provider's own colour, as on the taskbar strip; the pill, glyph and warning text carry the status.
+        var brand = ProviderBrush(provider);
 
         var line = new DockPanel { Margin = new Thickness(0, 12, 0, 5) };
         var reset = new StackPanel { Orientation = Orientation.Horizontal };
         DockPanel.SetDock(reset, Dock.Right);
-        reset.Children.Add(new TextBlock { Text = "", FontFamily = Theme.Icons, FontSize = 10, Foreground = Theme.Secondary, Margin = new Thickness(0, 1, 5, 0), VerticalAlignment = VerticalAlignment.Center });
-        reset.Children.Add(Theme.Label(ResetPhrase(latest.ResetAt), 10.5, Theme.Secondary));
+        reset.Children.Add(Spaced(Theme.Glyph("\uE823", 10, Theme.Secondary), 1, 0));
+        reset.Children.Add(Spaced(Theme.Number(ResetPhrase(latest.ResetAt), 10.5, Theme.Secondary), 0, 5));
         line.Children.Add(reset);
         var reading = new StackPanel { Orientation = Orientation.Horizontal };
         var label = Theme.Label(latest.WindowLabel, 11, Theme.Secondary);
         label.Width = 48;
         reading.Children.Add(label);
-        reading.Children.Add(Theme.Label($"{settings.Meter(latest.UsedPercent):0}%", 13.5, Theme.Text, bold: true));
-        reading.Children.Add(Spaced(Theme.Label(settings.Noun, 10, Theme.Tertiary), 0, 6));
+        reading.Children.Add(Theme.Number($"{settings.Meter(latest.UsedPercent):0}%", 14, Theme.Text, bold: true));
+        reading.Children.Add(Spaced(Theme.Label(settings.Noun, 10, Theme.Tertiary), 1, 5));
         line.Children.Add(reading);
         panel.Children.Add(line);
 
         double? projected = forecast.ProjectedUsed is { } p ? settings.Meter(Math.Clamp(p, 0, 100)) : null;
-        panel.Children.Add(UsageBar(settings.Meter(latest.UsedPercent), projected, colour));
+        panel.Children.Add(UsageBar(settings.Meter(latest.UsedPercent), projected, brand));
 
-        var outlook = forecast switch
-        {
-            { Status: PaceStatus.Limited } => "Limit reached",
-            // Far past the limit, a percentage stops meaning anything; the run-out line carries the detail.
-            { ProjectedUsed: > 200 } => "Well over pace for this window",
-            // As on the Mac, an over-budget forecast shows below zero, so easing off visibly climbs back.
-            { ProjectedUsed: { } used } => $"{(forecast.Status == PaceStatus.Safe ? "On track: " : "")}approx {settings.Meter(used):0}% {settings.Noun} at reset",
-            _ => "Not enough history to forecast yet",
-        };
-        var summary = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(1, 6, 0, 0) };
-        summary.Children.Add(Dot(forecast.Status == PaceStatus.NoData ? Theme.Neutral : colour, 6));
-        if (forecast.Early) { outlook += " · early estimate"; }
-        summary.Children.Add(Theme.Label(outlook, 10.5, forecast.Status is PaceStatus.Safe or PaceStatus.NoData ? Theme.Secondary : colour));
-        panel.Children.Add(summary);
-        if (Forecast.RunOut(window) is { } runOut) { panel.Children.Add(Spaced(Theme.Label(runOut, 10, Theme.Risky, bold: true), 2, 12)); }
+        if (Outlook(window) is not { } outlook) { return; }
+        var tone = Forecast.RunOutAt(window) is not null ? Theme.Risky : forecast.Status == PaceStatus.Safe ? Theme.Secondary : colour;
+        panel.Children.Add(Spaced(Theme.Label(outlook, 10.5, tone, bold: true), 7, 1));
     }
 
-    /// <summary>One track: solid up to the level that survives to reset, faint for the slice forecast to change.</summary>
+    /// <summary>One line on where the window is heading, worded as the Mac (v1.0.135): the run-out time when the
+    /// limit comes first, otherwise what is left at reset. Limited and unforecast windows say nothing, since the pill
+    /// covers them, and a calm, idle short window says nothing because "Approx. 100% left" is noise there.</summary>
+    internal static string? Outlook(QuotaWindow window)
+    {
+        var settings = AppSettings.Current;
+        var (latest, forecast) = window;
+        if (forecast.Status is PaceStatus.Limited or PaceStatus.NoData || forecast.ProjectedUsed is not { } used) { return null; }
+        if (latest.WindowDurationMins < 1_440 && forecast.Status == PaceStatus.Safe && used - latest.UsedPercent < 3) { return null; }
+        if (Forecast.RunOutAt(window) is { } at) { return $"Runs out {Clock(at)} · {Forecast.Span(latest.ResetAt - at)} early"; }
+        return used > 100 ? "Limit likely before reset" : $"Approx. {settings.Meter(used):0}% {settings.Noun} at reset";
+    }
+
+    /// <summary>The Mac's clockWithDay: a time today, a weekday within the week, a date beyond.</summary>
+    internal static string Clock(DateTimeOffset at)
+    {
+        var local = at.ToLocalTime();
+        var format = local.Date == DateTime.Today ? "HH:mm" : (local - DateTimeOffset.Now).TotalDays < 7 ? "ddd HH:mm" : "ddd d MMM HH:mm";
+        return local.ToString(format, System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>One capsule, as the Mac draws it: solid and glowing up to the level that survives to reset,
+    /// frosted for the slice the forecast says will change, with a bright tick at the forecast level.</summary>
     private static UIElement UsageBar(double now, double? projected, Media.Brush colour)
     {
         now = Math.Clamp(now, 0, 100);
         var stable = Math.Min(now, projected ?? now);
         var upper = Math.Max(now, projected ?? now);
-        var bar = new Grid { Height = 8 };
+        var bar = new Grid { Height = 9 };
         foreach (var width in new[] { stable, upper - stable, 100 - upper }) { bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0, width), GridUnitType.Star) }); }
-        bar.Children.Add(new Border { Background = colour });
-        var change = new Border { Background = Theme.Fade(colour, 0.32), BorderBrush = Theme.Text, BorderThickness = new Thickness(upper - stable > 0.4 ? 1.5 : 0, 0, 0, 0) };
-        Grid.SetColumn(change, 1); bar.Children.Add(change);
-        var rest = new Border { Background = Theme.Track };
-        Grid.SetColumn(rest, 2); bar.Children.Add(rest);
-        bar.SizeChanged += (_, e) => bar.Clip = new Media.RectangleGeometry(new Rect(e.NewSize), 4, 4);
+        var track = new Border { Background = Theme.Track };
+        Grid.SetColumnSpan(track, 3); bar.Children.Add(track);
+        var solid = ((Media.SolidColorBrush)colour).Color;
+        bar.Children.Add(new Border
+        {
+            Background = new Media.LinearGradientBrush(Media.Color.FromArgb(217, solid.R, solid.G, solid.B), solid, 0),
+            Effect = new System.Windows.Media.Effects.DropShadowEffect { Color = solid, BlurRadius = 6, ShadowDepth = 0, Opacity = 0.5 },
+        });
+        if (upper - stable > 0.4)
+        {
+            var change = new Grid();
+            change.Children.Add(new Border { Background = Theme.Fade(colour, 0.2) });
+            change.Children.Add(new Border { Background = new Media.LinearGradientBrush(Media.Color.FromArgb(77, 255, 255, 255), Media.Color.FromArgb(10, 255, 255, 255), 90) });
+            Grid.SetColumn(change, 1); bar.Children.Add(change);
+        }
+        if (projected is { } level)
+        {
+            // The tick sits at the forecast level: the right edge of the solid part when usage will grow, of the frosted part otherwise.
+            var tick = new Border { Width = 1.5, Background = Theme.Fade(Theme.Brush("FFFFFF"), 0.9), HorizontalAlignment = HAlign.Right };
+            Grid.SetColumn(tick, Math.Clamp(level, 0, 100) >= now ? 1 : 0);
+            bar.Children.Add(tick);
+        }
+        bar.SizeChanged += (_, e) => bar.Clip = new Media.RectangleGeometry(new Rect(e.NewSize), 4.5, 4.5);
         System.Windows.Automation.AutomationProperties.SetName(bar, $"{now:0}% {AppSettings.Current.Noun}");
         return bar;
     }
 
-    private static Border Pill(PaceStatus status, bool empty)
+    /// <summary>The Mac's status chip (v1.0.135): the label in the status colour on a flat tint of it.</summary>
+    internal static Border Pill(PaceStatus status, bool empty)
     {
-        var text = status switch { PaceStatus.Safe => "Safe", PaceStatus.Watch => "Watch", PaceStatus.Risky => "At risk", PaceStatus.LimitLikely => "Limit likely", PaceStatus.Limited => "Limited", _ => empty ? "No data" : "Tracking" };
+        var text = status switch { PaceStatus.Safe => "On track", PaceStatus.Watch => "Watch", PaceStatus.Risky => "At risk", PaceStatus.LimitLikely => "Limit likely", PaceStatus.Limited => "Limited", _ => empty ? "No data" : "Tracking" };
         var colour = status == PaceStatus.NoData ? Theme.Secondary : Colour(status);
-        var row = new StackPanel { Orientation = Orientation.Horizontal };
-        row.Children.Add(Dot(colour, 6));
-        row.Children.Add(Theme.Label(text, 11, colour, bold: true));
-        return new Border { Background = Theme.Fade(colour, 0.16), BorderBrush = Theme.Fade(colour, 0.45), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(11), Padding = new Thickness(9, 2, 10, 3), VerticalAlignment = VerticalAlignment.Top, HorizontalAlignment = HAlign.Right, Child = row };
+        return new Border { Background = Theme.Fade(colour, 0.14), CornerRadius = new CornerRadius(6), Padding = new Thickness(8, 3, 8, 3), VerticalAlignment = VerticalAlignment.Top, HorizontalAlignment = HAlign.Right, Child = Theme.Label(text, 11, colour, bold: true) };
     }
+
+    /// <summary>The Mac's quota tints, softer than the taskbar strip's colours so bars and charts read on glass.</summary>
+    internal static Media.SolidColorBrush ProviderBrush(ProviderInfo provider) => Theme.Brush(provider.Key switch
+    {
+        "codex" => "61BFFF",
+        "claude" => "F6A17D",
+        "grok" => "B7C5D7",
+        "gemini" => "9897EF",
+        _ => provider.Colour,
+    });
+
+    internal static Media.Brush StatusBrush(PaceStatus status) => Colour(status);
 
     private static Media.Brush Colour(PaceStatus status) => status switch { PaceStatus.Safe => Theme.Safe, PaceStatus.Watch => Theme.Watch, PaceStatus.Risky or PaceStatus.LimitLikely => Theme.Risky, PaceStatus.Limited => Theme.Limited, _ => Theme.Neutral };
 
-    private static System.Windows.Shapes.Ellipse Dot(Media.Brush colour, double size) => new() { Width = size, Height = size, Fill = colour, Margin = new Thickness(0, 1, 5, 0), VerticalAlignment = VerticalAlignment.Center };
 
     private static T Spaced<T>(T element, double top, double left = 0) where T : FrameworkElement { element.Margin = new Thickness(left, top, 0, 0); return element; }
 

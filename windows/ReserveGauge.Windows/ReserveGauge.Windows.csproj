@@ -7,12 +7,14 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <Version>0.1.8</Version>
+    <Version>0.1.9</Version>
     <Product>ReserveGauge</Product>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\ReserveGauge.WindowsProbe\ReserveGauge.WindowsProbe.csproj" />
     <EmbeddedResource Include="Assets\favicon-32.png" LogicalName="favicon-32.png" />
+    <EmbeddedResource Include="Assets\app-icon-256.png" LogicalName="app-icon-256.png" />
+    <EmbeddedResource Include="..\Scripts\reservegauge-activity.ps1" LogicalName="reservegauge-activity.ps1" />
     <InternalsVisibleTo Include="ReserveGauge.Tests" />
   </ItemGroup>
 </Project>

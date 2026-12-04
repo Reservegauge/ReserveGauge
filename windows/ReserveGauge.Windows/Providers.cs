@@ -11,6 +11,9 @@ namespace ReserveGauge.Windows;
 internal static class ProviderFetcher
 {
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
+
+    /// <summary>The latest overage report from Claude's usage reply, kept in memory only; null until one arrives.</summary>
+    internal static ExtraUsage? ClaudeOverage { get; private set; }
     private static readonly string Home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
     internal static async Task<(List<Snapshot> Snapshots, string Status)> FetchClaudeAsync()
@@ -27,6 +30,7 @@ internal static class ProviderFetcher
             if (!response.IsSuccessStatusCode) { return ([], $"Claude usage returned HTTP {(int)response.StatusCode}."); }
             using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
             var snapshots = ParseClaudeUsage(document.RootElement, DateTimeOffset.UtcNow);
+            ClaudeOverage = ExtraUsage.Parse(document.RootElement);
             if (snapshots.Count > 0) { return (snapshots, "ok"); }
             return ([], IsAllIdle(document.RootElement) ? "No active Claude usage window." : "Claude usage had an unrecognised shape.");
         }

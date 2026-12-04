@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media.Animation;
 using Media = System.Windows.Media;
 
 namespace ReserveGauge.Windows;
@@ -23,6 +24,80 @@ internal static class Logos
                 new System.Windows.Point(0, 1), new System.Windows.Point(1, 0))),
             _ => throw new ArgumentOutOfRangeException(nameof(provider), provider, "No mark for this provider."),
         };
+    }
+
+    /// <summary>A provider's mark in one colour, for states drawn in a tint rather than the owner's artwork.</summary>
+    internal static FrameworkElement For(string provider, Media.Brush fill) => Mark(provider switch
+    {
+        "codex" => OpenAI,
+        "claude" => Claude,
+        "grok" => Grok,
+        "gemini" => Gemini,
+        _ => throw new ArgumentOutOfRangeException(nameof(provider), provider, "No mark for this provider."),
+    }, fill);
+
+    /// <summary>A mark as the Mac's menu bar draws it (MenuBarLogoTide): neutral while idle; while agents work, in the
+    /// provider's active colour, as a band of full ink rising through half-strength ink. With Windows animations off
+    /// the working mark is solid ink instead.</summary>
+    internal static FrameworkElement Strip(string provider, bool light, bool working, bool animated)
+    {
+        var neutral = light ? Media.Color.FromRgb(0x1A, 0x1A, 0x1A) : Media.Colors.White;
+        if (!working) { return For(provider, Solid(neutral)); }
+        var ink = ActiveColour(provider, light);
+        if (!animated) { return For(provider, Solid(ink)); }
+        var half = Media.Color.FromRgb((byte)((ink.R + neutral.R) / 2), (byte)((ink.G + neutral.G) / 2), (byte)((ink.B + neutral.B) / 2));
+        // From the bottom of the band to its top, faded at both ends, 1.6 marks tall, as the Mac's tide layer.
+        var band = new Media.LinearGradientBrush { StartPoint = new System.Windows.Point(0.5, 1), EndPoint = new System.Windows.Point(0.5, 0) };
+        band.GradientStops.Add(new Media.GradientStop(Media.Color.FromArgb(0, ink.R, ink.G, ink.B), 0));
+        band.GradientStops.Add(new Media.GradientStop(ink, 0.31));
+        band.GradientStops.Add(new Media.GradientStop(ink, 0.80));
+        band.GradientStops.Add(new Media.GradientStop(Media.Color.FromArgb(0, ink.R, ink.G, ink.B), 1));
+        band.RelativeTransform = new Media.TransformGroup { Children = { new Media.ScaleTransform(1, 1.6), Tide } };
+        var mark = new Grid { Width = Size, Height = Size };
+        mark.Children.Add(For(provider, Solid(half)));
+        mark.Children.Add(For(provider, band));
+        return mark;
+    }
+
+    /// <summary>The Mac's activeColour: brand colours tuned to read on a dark or a light bar.</summary>
+    private static Media.Color ActiveColour(string provider, bool light) => (Media.Color)Media.ColorConverter.ConvertFromString((provider, light) switch
+    {
+        ("codex", false) => "#57BFFF",
+        ("codex", true) => "#336BBD",
+        ("claude", false) => "#FF9E78",
+        ("claude", true) => "#A34024",
+        ("gemini", _) => "#9C73CC",
+        (_, false) => "#C9C9C9",
+        _ => "#3B3B3B",
+    })!;
+
+    private static Media.SolidColorBrush Solid(Media.Color colour)
+    {
+        var brush = new Media.SolidColorBrush(colour);
+        brush.Freeze();
+        return brush;
+    }
+
+    /// <summary>Where the band sits, as a share of the mark's height from its top. Every working mark shares this one
+    /// transform, so a single clock drives them all and none is left ticking when the strip is redrawn.</summary>
+    private static readonly Media.TranslateTransform Tide = new(0, 1);
+    private static bool tideRunning;
+
+    /// <summary>Runs the rise while any mark shows it and stops it otherwise. The Mac's keyframes: the band climbs from
+    /// below the mark (easing out), crosses it, then leaves through the top (easing in), every 3.2 seconds.</summary>
+    internal static void RunTide(bool run)
+    {
+        if (run == tideRunning) { return; }
+        tideRunning = run;
+        if (!run) { Tide.BeginAnimation(Media.TranslateTransform.YProperty, null); return; }
+        var rise = new DoubleAnimationUsingKeyFrames { Duration = TimeSpan.FromSeconds(3.2), RepeatBehavior = RepeatBehavior.Forever };
+        rise.KeyFrames.Add(new LinearDoubleKeyFrame(1.0, KeyTime.FromTimeSpan(TimeSpan.Zero)));
+        rise.KeyFrames.Add(new SplineDoubleKeyFrame(0.03, KeyTime.FromPercent(0.44), new KeySpline(0, 0, 0.58, 1)));
+        rise.KeyFrames.Add(new LinearDoubleKeyFrame(-0.24, KeyTime.FromPercent(0.62)));
+        rise.KeyFrames.Add(new SplineDoubleKeyFrame(-1.6, KeyTime.FromPercent(1), new KeySpline(0.42, 0, 1, 1)));
+        // 15 frames a second keeps the rise smooth on a 14-pixel mark; more only costs processor time and battery.
+        Timeline.SetDesiredFrameRate(rise, 15);
+        Tide.BeginAnimation(Media.TranslateTransform.YProperty, rise);
     }
 
     /// <summary>Any shape, scaled to fill the square and centred in it.</summary>

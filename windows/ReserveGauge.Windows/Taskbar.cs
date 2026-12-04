@@ -84,18 +84,49 @@ internal static class Taskbar
 
     private static volatile Rectangle[] knownButtons = [];
     private static int reading;
+    private static long staleUntil, lastRead;
+    private static Rectangle lastBar;
+    private static WinEventProc? windowWatch;
+
+    /// <summary>Taskbar buttons only change when a window appears or goes, so the strip asks Explorer for them
+    /// after that rather than every second: each answer costs Explorer about 15 ms of processor time. Reads
+    /// continue for a few seconds after a change, while new buttons slide into place. Call on the UI thread.</summary>
+    internal static void WatchWindows()
+    {
+        if (windowWatch is not null) { return; }
+        windowWatch = (_, _, window, item, child, _, _) =>
+        {
+            if (item == 0 && child == 0 && MayHaveButton(window)) { Volatile.Write(ref staleUntil, Environment.TickCount64 + 3_000); }
+        };
+        // Without the hook, fall back to reading every tick.
+        if (SetWinEventHook(ObjectShow, ObjectHide, 0, windowWatch, 0, 0, OutOfContext) == 0) { windowWatch = null; }
+    }
+
+    /// <summary>Windows gives a button to top-level windows that are unowned and not tool windows, or that ask for
+    /// one. Windows are hidden before they are destroyed, so showing and hiding cover both ends.</summary>
+    private static bool MayHaveButton(nint window)
+    {
+        if (GetAncestor(window, RootWindow) != window) { return false; }
+        var style = GetWindowLongPtr(window, ExtendedStyle);
+        return (style & AppWindow) != 0 || ((style & ToolWindow) == 0 && GetWindow(window, Owner) == 0);
+    }
 
     /// <summary>The taskbar's buttons as last seen. Asking Explorer takes tens of milliseconds, so it
     /// happens off the UI thread and the answer is used from the next tick.</summary>
-    private static Rectangle[] Buttons(nint bar)
+    private static Rectangle[] Buttons(nint bar, Rectangle barRect)
     {
-        if (Interlocked.Exchange(ref reading, 1) == 0)
+        var now = Environment.TickCount64;
+        // A moved or resized taskbar, a window that came or went, and a slow backstop for anything else.
+        var due = windowWatch is null || barRect != lastBar || now < Volatile.Read(ref staleUntil) || now - lastRead > 30_000;
+        if (due && Interlocked.Exchange(ref reading, 1) == 0)
         {
+            lastBar = barRect;
+            lastRead = now;
             _ = Task.Run(() =>
             {
                 try { knownButtons = ReadButtons(bar); }
                 // Explorer restarting or busy: keep the last answer and ask again next tick.
-                catch (Exception e) when (e is ElementNotAvailableException or COMException or InvalidOperationException or TimeoutException) { }
+                catch (Exception e) when (e is ElementNotAvailableException or COMException or InvalidOperationException or TimeoutException) { Volatile.Write(ref lastRead, 0); }
                 finally { Volatile.Write(ref reading, 0); }
             });
         }
@@ -122,7 +153,19 @@ internal static class Taskbar
         var notify = FindWindowEx(bar, 0, "TrayNotifyWnd", null);
         Rectangle? tray = notify != 0 && TryRect(notify, out var trayRect) ? trayRect : null;
         var settings = AppSettings.Current;
-        return Fit(screen, barRect, tray, looks, FullScreenAppInFront(screen, own), Buttons(bar), settings.StripPosition, settings.StripOffset);
+        return Fit(screen, barRect, tray, looks, FullScreenAppInFront(screen, own), Buttons(bar, barRect), settings.StripPosition, settings.StripOffset);
+    }
+
+    /// <summary>Whether the taskbar sits above <paramref name="own"/> in z-order, as it does after it is clicked.
+    /// Checked before raising the strip, so a strip already on top is left alone.</summary>
+    internal static bool Covers(nint own)
+    {
+        var bar = FindWindow("Shell_TrayWnd", null);
+        for (var above = GetWindow(own, Previous); above != 0; above = GetWindow(above, Previous))
+        {
+            if (above == bar) { return true; }
+        }
+        return false;
     }
 
     /// <summary>The primary taskbar's height in device pixels, or null when there is none.</summary>
@@ -172,5 +215,11 @@ internal static class Taskbar
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] private static extern nint GetWindowLongPtr(nint window, int index);
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] private static extern nint SetWindowLongPtr(nint window, int index, nint value);
+    private delegate void WinEventProc(nint hook, uint eventType, nint window, int item, int child, uint thread, uint time);
+    private const uint ObjectShow = 0x8002, ObjectHide = 0x8003, OutOfContext = 0;
+    private const uint RootWindow = 2, Previous = 3, Owner = 4;
+    [DllImport("user32.dll")] private static extern nint GetWindow(nint window, uint relation);
+    [DllImport("user32.dll")] private static extern nint SetWinEventHook(uint min, uint max, nint module, WinEventProc callback, uint process, uint thread, uint flags);
+    [DllImport("user32.dll")] private static extern nint GetAncestor(nint window, uint flags);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(nint window, StringBuilder name, int capacity);
 }

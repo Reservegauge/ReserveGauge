@@ -63,6 +63,16 @@ internal static class SettingsView
         display.Children.Add(windows);
         display.Children.Add(Gap(Theme.Label("Providers without the chosen window show the one they have.", 11, Theme.Tertiary), 5, 10));
         display.Children.Add(Theme.Check("Show quota remaining", "Show quota remaining", settings.ShowRemaining, on => { settings.ShowRemaining = on; changed(false); }));
+        display.Children.Add(Gap(Theme.Label("Dashboard sections", 12, Theme.Secondary, bold: true), 14, 4));
+        foreach (var (key, label) in AppSettings.Sections)
+        {
+            display.Children.Add(Theme.Check(label, $"Show {label} on the dashboard", settings.Shows(key), on =>
+            {
+                settings.HiddenSections.Remove(key);
+                if (!on) { settings.HiddenSections.Add(key); }
+                changed(false);
+            }));
+        }
         into.Children.Add(Theme.CardOf(display));
 
         var general = Section("GENERAL");
@@ -72,12 +82,24 @@ internal static class SettingsView
             catch (Exception exception) when (exception is UnauthorizedAccessException or System.Security.SecurityException or System.IO.IOException) { }
             changed(false); // Re-reads the registry, so the box shows what really happened.
         }));
+        general.Children.Add(Theme.Check("Claude Code activity hooks", "Claude Code activity hooks", ClaudeHooks.IsInstalled(), on =>
+        {
+            hookProblem = on ? ClaudeHooks.Install() : ClaudeHooks.Uninstall();
+            // The app watches the hooks' folder from the start, before the first hook writes to it.
+            if (on && hookProblem is null) { try { System.IO.Directory.CreateDirectory(ClaudeHooks.RecordsFolder); } catch (System.IO.IOException) { } }
+            AgentActivity.Rescan();
+            changed(false); // Re-reads Claude Code's settings, so the box shows what really happened.
+        }));
+        general.Children.Add(Gap(Theme.Label(hookProblem
+            ?? "Keeps a Claude Code turn showing as working through long, quiet steps, and stops it when the turn ends. Adds small hooks to Claude Code's settings; turning this off removes them.",
+            11, hookProblem is null ? Theme.Tertiary : Theme.Watch), 5, 10));
         general.Children.Add(Rule());
         general.Children.Add(UpdateRow());
         into.Children.Add(Theme.CardOf(general));
     }
 
     // Kept across rebuilds, which happen on every refresh while Settings is open.
+    private static string? hookProblem;
     private static Updates.Result? updateResult;
     private static bool checkingForUpdate;
     private static Action? showUpdate;

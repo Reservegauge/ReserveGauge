@@ -12,14 +12,38 @@ var reset = now.AddDays(5);
 Snapshot At(double minutesAgo, double used, DateTimeOffset? resets = null, double window = 10_080) =>
     new("codex", now.AddMinutes(-minutesAgo), resets ?? reset, used, 100 - used, window);
 
-Check("a one-minute percentage tick is not a forecast", Forecast.Assess([At(1, 24), At(0, 25)]).Status == PaceStatus.NoData);
-var steady = Forecast.Assess([At(1_200, 20), At(0, 22)]);
-Check("slow burn over 20 hours is safe", steady.Status == PaceStatus.Safe && steady.ProjectedUsed is > 33 and < 35);
-Check("fast burn projects running out", Forecast.Assess([At(60, 40), At(0, 50)]) is { Status: PaceStatus.Risky, HoursToLimit: > 4.9 and < 5.1 });
-// 50% used burning 10% an hour: out in 5 hours, 115 hours before a reset 5 days away.
-Check("the run-out line says how early", Forecast.RunOut(QuotaWindow.For("codex", [At(60, 40), At(0, 50)], now)[0]) is { } early && early.EndsWith("· 4d 19h early", StringComparison.Ordinal));
+// The Smart forecast's shared cases, run by both the Mac and Windows suites (Fixtures/forecast).
+var fixtureDirectory = new DirectoryInfo(AppContext.BaseDirectory);
+while (fixtureDirectory is not null && !File.Exists(Path.Combine(fixtureDirectory.FullName, "Fixtures", "forecast", "cases.json"))) { fixtureDirectory = fixtureDirectory.Parent; }
+Check("the shared forecast cases are found", fixtureDirectory is not null);
+if (fixtureDirectory is not null)
+{
+    using var fixtures = JsonDocument.Parse(File.ReadAllText(Path.Combine(fixtureDirectory.FullName, "Fixtures", "forecast", "cases.json")));
+    var fixtureNow = DateTimeOffset.Parse(fixtures.RootElement.GetProperty("now").GetString()!);
+    var tolerance = fixtures.RootElement.GetProperty("tolerance").GetDouble();
+    bool Near(double? actual, JsonElement expected) => expected.ValueKind == JsonValueKind.Null ? actual is null : actual is { } a && Math.Abs(a - expected.GetDouble()) <= tolerance;
+    foreach (var fixture in fixtures.RootElement.GetProperty("cases").EnumerateArray())
+    {
+        var readings = fixture.GetProperty("readings").EnumerateArray().Select(r => new Snapshot("codex", fixtureNow.AddMinutes(-r[0].GetDouble()),
+            fixtureNow.AddMinutes(r[2].GetDouble()), r[1].GetDouble(), 100 - r[1].GetDouble(), r[3].GetDouble(), LowConfidence: r[4].GetInt32() == 1)).ToList();
+        var got = Forecast.Assess(readings, fixtureNow);
+        var expect = fixture.GetProperty("expect");
+        var caseFailures = new List<string>();
+        if (!string.Equals(got.Status.ToString(), expect.GetProperty("status").GetString(), StringComparison.OrdinalIgnoreCase)) { caseFailures.Add($"status {got.Status}"); }
+        if (!string.Equals(got.Basis.ToString(), expect.GetProperty("basis").GetString(), StringComparison.OrdinalIgnoreCase)) { caseFailures.Add($"basis {got.Basis}"); }
+        if (expect.TryGetProperty("projectedUsed", out var projected) && !Near(got.ProjectedUsed, projected)) { caseFailures.Add($"projected {got.ProjectedUsed}"); }
+        if (!Near(got.RunOut is { } runOut ? (runOut - fixtureNow).TotalHours : null, expect.GetProperty("runOutInHours"))) { caseFailures.Add($"run-out {got.RunOut}"); }
+        if (expect.TryGetProperty("confidence", out var confidence) && !string.Equals(got.Confidence, confidence.GetString(), StringComparison.OrdinalIgnoreCase)) { caseFailures.Add($"confidence {got.Confidence}"); }
+        if (expect.TryGetProperty("evidenceDays", out var days) && got.Evidence != $"Based on usage across {days.GetInt32()} days") { caseFailures.Add($"evidence {got.Evidence}"); }
+        Check($"shared forecast case: {fixture.GetProperty("name").GetString()}{(caseFailures.Count > 0 ? " (" + string.Join(", ", caseFailures) + ")" : "")}", caseFailures.Count == 0);
+    }
+}
+Check("fast weekly burn records hours to the limit for advice", Forecast.Assess([At(60, 40), At(0, 50)], now) is { Status: PaceStatus.Risky, HoursToLimit: > 47.99 and < 48.01 });
+// 50% used in the 48 hours since the window opened: out in 48 more hours, 72 hours before a reset 5 days away.
+Check("the run-out line says how early", Forecast.RunOut(QuotaWindow.For("codex", [At(60, 40), At(0, 50)], now)[0]) is { } early
+    && (early.EndsWith("· 3d 0h early", StringComparison.Ordinal) || early.EndsWith("· 2d 23h early", StringComparison.Ordinal)));
 Check("no run-out line when the quota lasts", Forecast.RunOut(QuotaWindow.For("codex", [At(1_200, 20), At(0, 22)], now)[0]) is null);
-Check("readings from the previous quota window are ignored", Forecast.Assess([At(60, 90, now.AddMinutes(-30)), At(0, 2)]).Status == PaceStatus.NoData);
+Check("readings from the previous quota window do not feed the pace", Forecast.Assess([At(60, 90, now.AddMinutes(-30)), At(0, 2)], now).ProjectedUsed is null);
 Check("an exhausted quota is limited", Forecast.Assess([At(0, 100)]).Status == PaceStatus.Limited);
 Check("a window the provider stopped reporting is dropped", QuotaWindow.For("codex", [At(600, 5, window: 300), At(0, 25)], now).Count == 1);
 
@@ -79,6 +103,10 @@ try
     History.Compact(history, now, whenLargerThan: 0);
     var kept = SnapshotReader.Read(history).Select(s => s.UsedPercent).ToArray();
     Check("history keeps recent readings, one an hour when older, nothing past two weeks", kept.SequenceEqual([3d, 4d, 5d]));
+    var marked = File.GetLastWriteTimeUtc(history).AddMinutes(-5);
+    File.SetLastWriteTimeUtc(history, marked);
+    History.Compact(history, now, whenLargerThan: 0);
+    Check("a history with nothing to age out is not rewritten every refresh", File.GetLastWriteTimeUtc(history) == marked);
 
     var cached = SnapshotReader.Read(history);
     using (var lease = QuotaHistoryFile.TryLock(history) ?? throw new IOException("Fixture lock unavailable."))
@@ -185,6 +213,282 @@ Check("a dragged position over an app moves just above it", Fit(StripPosition.Cu
 Check("above a taskbar at the top means below it", Taskbar.Fit(screen, new Rectangle(0, 0, 1920, 48), new Rectangle(1600, 0, 320, 48), looks, false, [new Rectangle(0, 0, 800, 48), new Rectangle(800, 0, 750, 48)])?.At == new Point(1612, 56));
 var onlyCodex = new[] { new Snapshot("codex", DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddDays(1), 10, 90, 10080) };
 Check("providers never read take no taskbar space", StripWindow.Shown(new AppSettings(), onlyCodex).Select(p => p.Key).SequenceEqual(["codex"]));
+
+Check("recent daily pace names itself as the evidence", new ForecastAssessment(PaceStatus.Risky, 120, 10, Basis: ForecastBasis.RecentDailyPace).Evidence == "Based on recent daily pace");
+
+// The backtest scores only closed, watched windows, from what was known at each checkpoint.
+// A weekly window that closed a day ago, read hourly at a steady 0.5 points an hour, then the current window.
+var closedReset = now.AddDays(-1);
+var closedWindow = Enumerable.Range(0, 168).Select(h => new Snapshot("codex", closedReset.AddHours(-h), closedReset, (168 - h) * 0.5, 100 - (168 - h) * 0.5, 10_080)).ToList();
+var currentWindow = Enumerable.Range(0, 20).Select(h => At(h * 60, 30)).ToList();
+var report = ForecastBacktest.Evaluate([.. closedWindow, .. currentWindow], now);
+var steadyScore = report.Scores.Single(s => s.Method == "since window opened");
+Check("the backtest leaves the open window out", report.CompletedWindows == 1);
+Check("a steady window is scored at 72, 24 and 6 hours with no error for its own pace",
+    steadyScore.Checkpoints == 3 && steadyScore.MeanAbsoluteError < 1e-9);
+Check("the full Smart forecast is scored too", report.Scores.Any(s => s.Method == "Smart (as shown)" && s.Checkpoints == 3));
+var later = closedWindow.Select(r => r with { Timestamp = now.AddHours(1), UsedPercent = 99, RemainingPercent = 1 }).Take(5);
+Check("readings after now cannot change the score", ForecastBacktest.Describe(ForecastBacktest.Evaluate([.. closedWindow, .. currentWindow, .. later], now)) == ForecastBacktest.Describe(report));
+Check("a window not watched to within 6 hours of its reset is not scored",
+    ForecastBacktest.Evaluate(closedWindow.Where(r => r.Timestamp < closedReset.AddHours(-7)).ToList(), now).Scores.Count == 0);
+
+// The dashboard words and picks windows as the Mac popover does.
+var calmSession = new QuotaWindow(At(0, 25, now.AddHours(3), 300), new ForecastAssessment(PaceStatus.Safe, 26, null));
+Check("a calm, idle five-hour window adds no outlook line", DashboardWindow.Outlook(calmSession) is null);
+Check("a busy five-hour window says roughly where it ends, as the Mac's single outlook line", DashboardWindow.Outlook(calmSession with { Forecast = new(PaceStatus.Safe, 60, null) }) is { } busy && busy.StartsWith("Approx. ", StringComparison.Ordinal) && busy.EndsWith(" at reset", StringComparison.Ordinal));
+Check("a window with no projection leaves its warning to the pill", DashboardWindow.Outlook(calmSession with { Forecast = new(PaceStatus.Watch, null, null) }) is null);
+Check("a projection past the limit with no run-out time says the limit is likely", DashboardWindow.Outlook(calmSession with { Forecast = new(PaceStatus.LimitLikely, 130, null) }) == "Limit likely before reset");
+
+// What-ifs scale only the rest of the window's burn, as the Mac's default multipliers.
+var weekAhead = new QuotaWindow(At(0, 40, now.AddDays(3)), new ForecastAssessment(PaceStatus.Watch, 80, null));
+var codexTiles = Scenarios.For("codex", weekAhead, "high", false, now);
+Check("Codex what-ifs offer medium, extra-high and Fast Mode from high effort", codexTiles.Select(t => t.Title).SequenceEqual(["Medium effort", "Extra-high effort", "Fast Mode on"]));
+Check("lower effort lands below the current forecast and Fast Mode runs out before reset",
+    codexTiles[0].ProjectedUsed is > 40 and < 80 && codexTiles[2].RunOutAt is { } fastOut && fastOut < weekAhead.Latest.ResetAt);
+Check("unknown Claude effort assumes high and says so", Scenarios.For("claude", weekAhead, null, false, now) is [{ Evidence: var evidence }, ..] && evidence.Contains("Assumes high effort"));
+Check("a limited window has no what-ifs", Scenarios.For("codex", weekAhead with { Forecast = new(PaceStatus.Limited, 100, null) }, "high", false, now).Count == 0);
+
+// Recommendations merge the same advice across providers, as the Mac does.
+var risky = new QuotaWindow(At(0, 70, now.AddDays(3)), new ForecastAssessment(PaceStatus.Risky, 130, 20));
+var advice = Recommendations.Grouped(Recommendations.For([(ProviderInfo.All.Single(p => p.Key == "codex"), [risky]), (ProviderInfo.All.Single(p => p.Key == "claude"), [risky])], now));
+Check("two providers needing the same action share one line naming both", advice is [(var who, _)] && who == $"{ProviderInfo.All.Single(p => p.Key == "codex").Name} and {ProviderInfo.All.Single(p => p.Key == "claude").Name}");
+
+// Claude overage arrives in minor units and must never be shown in the wrong currency.
+ExtraUsage? Overage(string json) { using var d = JsonDocument.Parse(json); return ExtraUsage.Parse(d.RootElement); }
+Check("overage pence become pounds", Overage("""{"extra_usage":{"is_enabled":true,"used_credits":1234,"monthly_limit":5000,"currency":"GBP"}}""") is { Used: 12.34, Limit: 50 } gbp && gbp.Format(gbp.Used) == "£12.34");
+Check("a placeholder currency is not shown", Overage("""{"extra_usage":{"is_enabled":true,"used_credits":10,"currency":"XXX"}}""") is null);
+Check("missing spend is unknown, not zero", Overage("""{"extra_usage":{"is_enabled":true,"currency":"USD"}}""") is null);
+Check("forecast confidence follows the Mac's reading thresholds", Forecast.Confidence(4) == "Low" && Forecast.Confidence(10) == "Medium" && Forecast.Confidence(24) == "High");
+Check("hidden dashboard sections stay hidden and others show", new AppSettings { HiddenSections = ["trends"] } is var hidden && !hidden.Shows("trends") && hidden.Shows("forecast"));
+var lastWeek = At(600, 80, reset.AddDays(-7));
+var thisWeek = QuotaWindow.For("codex", [lastWeek, At(120, 10), At(0, 12)], now)[0];
+Check("the chart leaves out readings from before the last reset", ForecastCard.Series(thisWeek, [lastWeek, At(120, 10), At(0, 12)]).All(s => s.ResetAt == reset));
+var codexInfo = ProviderInfo.All.Single(p => p.Key == "codex");
+var claudeInfo = ProviderInfo.All.Single(p => p.Key == "claude");
+var calmWeek = new QuotaWindow(At(0, 20), new ForecastAssessment(PaceStatus.Safe, 40, null));
+var riskySession = new QuotaWindow(At(0, 70, now.AddHours(2), 300) with { Provider = "claude" }, new ForecastAssessment(PaceStatus.Risky, 140, 1.5));
+IReadOnlyList<(ProviderInfo, IReadOnlyList<QuotaWindow>)> two = [(codexInfo, [calmWeek]), (claudeInfo, [riskySession])];
+Check("auto focus follows the window most at risk", ForecastCard.Pick(two, null)?.Item1.Key == "claude");
+Check("a pinned window is kept", ForecastCard.Pick(two, new ForecastFocus("codex", 10_080))?.Item1.Key == "codex");
+Check("a pinned window that is no longer reported falls back to auto", ForecastCard.Pick(two, new ForecastFocus("codex", 300))?.Item1.Key == "claude");
+// Halfway through a seven-day window, even pace is 50% used.
+var midWeek = At(0, 0, now.AddDays(3.5));
+Check("over half used at half time is over pace", ForecastCard.Pace(midWeek with { UsedPercent = 70 }, now)?.Verdict == PaceVerdict.Over);
+Check("within five points of even is on pace", ForecastCard.Pace(midWeek with { UsedPercent = 53 }, now)?.Verdict == PaceVerdict.On);
+Check("a five-hour window has no pace verdict", ForecastCard.Pace(At(0, 50, now.AddHours(2), 300), now) is null);
+
+// Agents: a transcript written within the last minute is one agent at work; Codex counts only its rollouts.
+var agentRoot = Path.Combine(Path.GetTempPath(), "rg-agents-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(Path.Combine(agentRoot, "2026", "11", "20"));
+var agentNow = DateTime.UtcNow;
+void Transcript(string name, TimeSpan age) { var path = Path.Combine(agentRoot, "2026", "11", "20", name); File.WriteAllText(path, "{}"); File.SetLastWriteTimeUtc(path, agentNow - age); }
+Transcript("rollout-a.jsonl", TimeSpan.FromSeconds(5));
+Transcript("rollout-b.jsonl", TimeSpan.FromMinutes(10));
+Transcript("history.jsonl", TimeSpan.FromSeconds(5));
+Check("a resumed agent writing into an old dated folder is counted, an idle one is not", AgentScan.Active(agentRoot, "rollout-", agentNow) == 1);
+Check("Codex counts only rollout transcripts", AgentScan.Active(agentRoot, "", agentNow) == 2);
+Check("a missing folder counts no agents", AgentScan.Active(Path.Combine(agentRoot, "missing"), "", agentNow) == 0);
+Directory.Delete(agentRoot, recursive: true);
+Check("an agent that stops reads as finished, not idle", AgentScan.Next(AgentState.Working, 0) == AgentState.Finished);
+Check("finished stays until the next run", AgentScan.Next(AgentState.Finished, 0) == AgentState.Finished && AgentScan.Next(AgentState.Finished, 2) == AgentState.Working);
+Check("nothing seen yet stays idle", AgentScan.Next(AgentState.Idle, 0) == AgentState.Idle);
+
+// Usage history: synthetic transcripts in a temporary home, read in UTC so day boundaries are fixed.
+var usageRoot = Path.Combine(Path.GetTempPath(), "rg-usage-" + Guid.NewGuid().ToString("N"));
+var usageNow = new DateTimeOffset(2026, 12, 3, 12, 0, 0, TimeSpan.Zero);
+var usageCase = 0;
+string UsageHome() => Path.Combine(usageRoot, $"case{++usageCase}");
+UsageLog UsageLogAt(string home) => new(Path.Combine(home, "claude"), Path.Combine(home, "codex"), TimeZoneInfo.Utc);
+void Jsonl(string path, string text, DateTimeOffset? modified = null, bool append = false)
+{
+    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+    if (append) { File.AppendAllText(path, text); } else { File.WriteAllText(path, text); }
+    File.SetLastWriteTimeUtc(path, (modified ?? usageNow.AddHours(-1)).UtcDateTime);
+}
+string Turn(DateTimeOffset at, long input, long output = 0, string? id = null, string? model = null) =>
+    JsonSerializer.Serialize(new { type = "assistant", timestamp = at.ToString("o"), message = new { id, model, usage = new { input_tokens = input, output_tokens = output } } }) + "\n";
+string CodexTurn(DateTimeOffset at, long total, long input, long cached, long output) =>
+    JsonSerializer.Serialize(new { timestamp = at.ToString("o"), payload = new { type = "token_count", info = new { last_token_usage = new { total_tokens = total, input_tokens = input, cached_input_tokens = cached, output_tokens = output } } } }) + "\n";
+var usageMorning = usageNow.AddHours(-2);
+
+var resumed = UsageHome();
+Jsonl(Path.Combine(resumed, "claude", "p", "a.jsonl"), Turn(usageMorning, 0, 100, "m1"));
+Jsonl(Path.Combine(resumed, "claude", "p", "b.jsonl"), Turn(usageMorning.AddMinutes(5), 0, 150, "m1") + Turn(usageMorning, 50, id: "m2"));
+Check("a message repeated in a resumed transcript counts once, at its largest counts",
+    UsageLogAt(resumed).Read(usageNow).Providers["claude"].Last7DaysTokens[6] == 200);
+
+var opus = UsageHome();
+Jsonl(Path.Combine(opus, "claude", "p", "a.jsonl"), Turn(usageMorning, 1_000_000, model: "claude-opus-5-5"));
+var unnamed = UsageHome();
+Jsonl(Path.Combine(unnamed, "claude", "p", "a.jsonl"), Turn(usageMorning, 1_000_000) + Turn(usageMorning, 1_000_000, model: "claude-sonnet-5-5"));
+Check("a million Opus input tokens cost $15 and Sonnet or an unnamed model $3, in pounds",
+    Math.Abs(UsageLogAt(opus).Read(usageNow).TodayCostGbp - 15 * 0.79) < 1e-9
+    && Math.Abs(UsageLogAt(unnamed).Read(usageNow).TodayCostGbp - 6 * 0.79) < 1e-9);
+
+// 800 input of which 600 cached: 200 fresh at $1.25, 600 cached at $0.125, 200 output at $10 per million.
+var codexHome = UsageHome();
+Jsonl(Path.Combine(codexHome, "codex", "sessions", "2026", "12", "03", "rollout-a.jsonl"),
+    CodexTurn(usageMorning, 1_000, 800, 600, 200) + """{"timestamp":"2026-12-03T10:00:00Z","payload":{"type":"agent_message"}}""" + "\n");
+Jsonl(Path.Combine(codexHome, "codex", "archived_sessions", "rollout-b.jsonl"), CodexTurn(usageMorning, 500, 0, 0, 0));
+var codexUsage = UsageLogAt(codexHome).Read(usageNow).Providers["codex"];
+Check("Codex token counts are read from live and archived rollouts, with cached input priced as a cache read",
+    codexUsage.Last7DaysTokens[6] == 1_500 && Math.Abs(codexUsage.WeekCostGbp - 0.002325 * 0.79) < 1e-12);
+
+var stale = UsageHome();
+Jsonl(Path.Combine(stale, "claude", "p", "old.jsonl"), Turn(usageNow.AddDays(-3), 1_000), usageNow.AddDays(-40));
+Check("a transcript untouched for over 31 days is not scanned", !UsageLogAt(stale).Read(usageNow).Providers["claude"].HasHistory);
+
+var growing = UsageHome();
+var growingFile = Path.Combine(growing, "claude", "p", "live.jsonl");
+var partial = Turn(usageMorning, 0, 7, "m2");
+Jsonl(growingFile, Turn(usageMorning, 0, 10, "m1") + partial[..20]);
+var growingLog = UsageLogAt(growing);
+var beforeAppend = growingLog.Read(usageNow).Providers["claude"].Last7DaysTokens[6];
+Jsonl(growingFile, partial[20..] + Turn(usageMorning, 0, 5), append: true);
+var afterAppend = growingLog.Read(usageNow).Providers["claude"].Last7DaysTokens[6];
+Check("a refresh picks up appended and completed lines without counting earlier ones twice",
+    beforeAppend == 10 && afterAppend == 22 && growingLog.Read(usageNow).Providers["claude"].Last7DaysTokens[6] == 22);
+
+var malformed = UsageHome();
+Jsonl(Path.Combine(malformed, "claude", "p", "a.jsonl"), "not json\n{\"timestamp\":\"2026-12-03T10:00:00Z\",\"usage\":{\"input_tokens\":\n[\"usage\"]\n" + Turn(usageMorning, 42));
+Check("malformed lines are skipped and the rest of the transcript still counts",
+    UsageLogAt(malformed).Read(usageNow).Providers["claude"].Last7DaysTokens[6] == 42);
+
+var sparse = UsageHome();
+Jsonl(Path.Combine(sparse, "claude", "p", "a.jsonl"), Turn(usageNow.AddDays(-1), 100) + Turn(usageNow.AddDays(-3), 300) + Turn(usageNow.AddDays(-10), 1_000));
+var sparseUsage = UsageLogAt(sparse).Read(usageNow).Providers["claude"];
+Check("the daily average ignores days with no usage", sparseUsage.AverageDailyTokens == 200);
+Check("rolling weeks put each day in its seven-day bucket, oldest first", sparseUsage.Weeks.SequenceEqual([0L, 0L, 1_000L, 400L]));
+
+var late = UsageHome();
+Jsonl(Path.Combine(late, "claude", "p", "a.jsonl"), Turn(new DateTimeOffset(2026, 12, 2, 23, 30, 0, TimeSpan.Zero), 500) + Turn(new DateTimeOffset(2026, 12, 2, 3, 0, 0, TimeSpan.Zero), 100));
+Check("the busiest window stops at midnight as on the Mac", UsageLogAt(late).Read(usageNow).PeakWindow == "20:00–00:00");
+Check("no usage has no busiest window", UsageLogAt(UsageHome()).Read(usageNow).PeakWindow is null);
+// The parsed-turn cache, as the Mac's: a restart reads only what was appended since it last ran.
+var cacheHome = UsageHome();
+var cacheFile = Path.Combine(cacheHome, "usage-cache.bin");
+var cachedClaude = Path.Combine(cacheHome, "claude", "p", "a.jsonl");
+var cachedCodex = Path.Combine(cacheHome, "codex", "sessions", "rollout-a.jsonl");
+UsageLog CachedLog() => new(Path.Combine(cacheHome, "claude"), Path.Combine(cacheHome, "codex"), TimeZoneInfo.Utc, cacheFile);
+Jsonl(cachedClaude, Turn(usageMorning, 0, 10, "m1", "claude-opus-5-5"));
+Jsonl(cachedCodex, CodexTurn(usageMorning, 1_000, 800, 600, 200));
+var firstRun = CachedLog().Read(usageNow);
+// Same length, same creation and modified times, different counts: only a reparse would see the change.
+Jsonl(cachedClaude, Turn(usageMorning, 0, 20, "m1", "claude-opus-5-5"));
+var restarted = CachedLog().Read(usageNow);
+Check("a restart reuses saved turns, model pricing and Codex events instead of reparsing",
+    File.Exists(cacheFile) && restarted.Providers["claude"].Last7DaysTokens[6] == 10 && restarted.Providers["codex"].Last7DaysTokens[6] == 1_000
+    && Math.Abs(restarted.TodayCostGbp - firstRun.TodayCostGbp) < 1e-12 && UsageLogAt(cacheHome).Read(usageNow).Providers["claude"].Last7DaysTokens[6] == 20);
+Jsonl(cachedClaude, Turn(usageMorning, 0, 5, "m2"), append: true);
+Check("after a restart, lines appended since are added once", CachedLog().Read(usageNow).Providers["claude"].Last7DaysTokens[6] == 15);
+File.Delete(cachedClaude);
+// Longer than before, so only its new identity, not a shorter length, shows it was replaced.
+Jsonl(cachedClaude, Turn(usageMorning, 0, 30, "m3") + Turn(usageMorning, 0, 1, "m4") + Turn(usageMorning, 0, 2, "m5"));
+File.SetCreationTimeUtc(cachedClaude, usageNow.AddMinutes(-5).UtcDateTime);
+Check("a log recreated at the same path is read from the start", CachedLog().Read(usageNow).Providers["claude"].Last7DaysTokens[6] == 33);
+File.WriteAllText(cacheFile, "damaged");
+Check("a damaged cache is ignored and the logs are read in full", CachedLog().Read(usageNow).Providers["claude"].Last7DaysTokens[6] == 33);
+Directory.Delete(usageRoot, recursive: true);
+
+Check("a prior week under 100K tokens shows as new, not a percentage",
+    UsageLog.TrendPercent(200_000, 99_999) is null && UsageLog.TrendPercent(200_000, 100_000) == 100);
+Check("a prior week under 5% of this week shows as new", UsageLog.TrendPercent(10_000_000, 400_000) is null && UsageLog.TrendPercent(90_000, 120_000) == -25);
+Check("token counts are compact as on the Mac",
+    UsageLog.Tokens(1_250_000_000) == "1.2B" && UsageLog.Tokens(63_400_000) == "63M" && UsageLog.Tokens(4_500) == "4K" && UsageLog.Tokens(999) == "999");
+Check("spend shows pence under £100 and grouped pounds above", UsageLog.Money(4.5) == "£4.50" && UsageLog.Money(1_234.4) == "£1,234");
+
+// Claude Code activity hooks: the installer must never damage a user's Claude Code settings.
+var hookHome = Directory.CreateTempSubdirectory("reservegauge-hooks-").FullName;
+try
+{
+    var claudeSettings = Path.Combine(hookHome, "settings.json");
+    var hookScript = Path.Combine(hookHome, "ReserveGauge", "hooks", ClaudeHooks.ScriptName);
+    const string userSettings = """
+        {
+          "statusLine": { "type": "command", "command": "powershell -File bridge.ps1" },
+          "hooks": { "UserPromptSubmit": [ { "hooks": [ { "type": "command", "command": "python -S reminder.py", "timeout": 5 } ] } ] },
+          "theme": "dark"
+        }
+        """;
+    File.WriteAllText(claudeSettings, userSettings);
+    var installed = ClaudeHooks.Install(claudeSettings, hookScript);
+    var afterInstall = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(claudeSettings))!;
+    Check("installing the hooks keeps the user's own hook, status line and other settings",
+        installed is null && ClaudeHooks.IsInstalled(claudeSettings)
+        && (string?)afterInstall["hooks"]!["UserPromptSubmit"]![0]!["hooks"]![0]!["command"] == "python -S reminder.py"
+        && (string?)afterInstall["statusLine"]!["command"] == "powershell -File bridge.ps1" && (string?)afterInstall["theme"] == "dark");
+    var once = File.ReadAllText(claudeSettings);
+    _ = ClaudeHooks.Install(claudeSettings, hookScript);
+    Check("installing twice adds nothing more", File.ReadAllText(claudeSettings) == once
+        && afterInstall["hooks"]!["Stop"]!.AsArray().Count == 1 && afterInstall["hooks"]!["UserPromptSubmit"]!.AsArray().Count == 2);
+    Check("the user's settings are backed up before the first change", File.ReadAllText(claudeSettings + ".reservegauge-activity-backup") == userSettings);
+    var removed = ClaudeHooks.Uninstall(claudeSettings);
+    Check("removing the hooks leaves the user's settings as they were",
+        removed is null && !ClaudeHooks.IsInstalled(claudeSettings)
+        && System.Text.Json.Nodes.JsonNode.DeepEquals(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(claudeSettings)), System.Text.Json.Nodes.JsonNode.Parse(userSettings)));
+    File.WriteAllText(claudeSettings, "{ \"hooks\": [ ] }");
+    Check("an unexpected hooks shape is refused and left alone", ClaudeHooks.Install(claudeSettings, hookScript) is not null && File.ReadAllText(claudeSettings) == "{ \"hooks\": [ ] }");
+    File.WriteAllText(claudeSettings, "{ // a comment\n \"theme\": \"dark\" }");
+    Check("a settings file that cannot be parsed is left alone", ClaudeHooks.Install(claudeSettings, hookScript) is not null && File.ReadAllText(claudeSettings).Contains("// a comment", StringComparison.Ordinal));
+
+    // The shipped script, run as Claude Code runs it: it keeps the state and transcript, never the prompt.
+    if (OperatingSystem.IsWindows())
+    {
+        var transcriptPath = Path.Combine(hookHome, "session.jsonl");
+        int RunHook(string payload)
+        {
+            var start = new System.Diagnostics.ProcessStartInfo("powershell", $"-NoProfile -ExecutionPolicy Bypass -File \"{hookScript}\"") { RedirectStandardInput = true, UseShellExecute = false, CreateNoWindow = true };
+            start.Environment["LOCALAPPDATA"] = hookHome;
+            using var process = System.Diagnostics.Process.Start(start)!;
+            process.StandardInput.Write(payload);
+            process.StandardInput.Close();
+            process.WaitForExit(30_000);
+            return process.ExitCode;
+        }
+        string Payload(string hookEvent) => System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, string>
+        {
+            ["session_id"] = "abc-123", ["transcript_path"] = transcriptPath, ["hook_event_name"] = hookEvent, ["prompt"] = "SECRET-PROMPT-TEXT",
+        });
+        var record = Path.Combine(hookHome, "ReserveGauge", "activity", "claude-sessions", "abc-123.json");
+        var exit = RunHook(Payload("UserPromptSubmit"));
+        var written = File.Exists(record) ? File.ReadAllText(record) : "";
+        Check("the hook records a turn as working with its transcript, and never the prompt",
+            exit == 0 && HookSessions.Parse(written) is { State: "working" } started && started.Transcript == transcriptPath && !written.Contains("SECRET", StringComparison.Ordinal));
+        _ = RunHook(Payload("Stop"));
+        Check("the hook records the end of a turn", HookSessions.Parse(File.ReadAllText(record)) is { State: "done" });
+        Check("the hook never fails Claude Code, even on input it cannot read", RunHook("not json") == 0 && RunHook("{\"session_id\":\"../../x\",\"hook_event_name\":\"Stop\"}") == 0
+            && !File.Exists(Path.Combine(hookHome, "x.json")));
+    }
+}
+finally { Directory.Delete(hookHome, recursive: true); }
+
+// Whether a hooked session is still working.
+var hookNow = new DateTime(2026, 12, 4, 12, 0, 0, DateTimeKind.Utc);
+DateTime? QuietFor(double minutes) => hookNow.AddMinutes(-minutes);
+var turn = new HookRecord("working", hookNow.AddMinutes(-20), "t.jsonl");
+Check("a turn stays working through eight quiet minutes of a long tool call",
+    HookSessions.Working(turn, hookNow, _ => QuietFor(8), _ => false));
+Check("a turn quiet for ten minutes is treated as over", !HookSessions.Working(turn, hookNow, _ => QuietFor(10), _ => false));
+Check("an interrupted turn is not working", !HookSessions.Working(turn, hookNow, _ => QuietFor(2), _ => true));
+Check("a finished turn is not working", !HookSessions.Working(turn with { State = "done" }, hookNow, _ => QuietFor(0), _ => false));
+var waiting = new HookRecord("waiting", hookNow.AddMinutes(-3), "t.jsonl");
+Check("waiting on a permission prompt is not work, until the transcript moves on",
+    !HookSessions.Working(waiting, hookNow, _ => QuietFor(4), _ => false) && HookSessions.Working(waiting, hookNow, _ => QuietFor(1), _ => false));
+
+var transcriptFolder = Directory.CreateTempSubdirectory("reservegauge-transcript-").FullName;
+try
+{
+    var tail = Path.Combine(transcriptFolder, "t.jsonl");
+    const string assistantLine = """{"type":"assistant","message":{"content":[{"type":"text","text":"Working on it"}]}}""";
+    const string interruptLine = """{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}""";
+    File.WriteAllLines(tail, [assistantLine, interruptLine, """{"type":"last-prompt","lastPrompt":"x"}""", """{"type":"cost-state"}"""]);
+    Check("an interruption is found behind the bookkeeping lines written after it", HookSessions.Interrupted(tail));
+    File.WriteAllLines(tail, [interruptLine, assistantLine]);
+    Check("a turn that carried on after an interruption is not interrupted", !HookSessions.Interrupted(tail));
+    File.WriteAllLines(tail, [assistantLine, interruptLine.Replace("{\"type\":\"user\"", "{\"type\":\"user\",\"isSidechain\":true", StringComparison.Ordinal)]);
+    Check("a subagent's interruption does not end the main turn", !HookSessions.Interrupted(tail));
+}
+finally { Directory.Delete(transcriptFolder, recursive: true); }
 
 Console.WriteLine(failures == 0 ? "All checks passed." : $"{failures} check(s) failed.");
 return failures == 0 ? 0 : 1;

@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://reservegauge.com">Website</a> ·
   <a href="https://github.com/Reservegauge/ReserveGauge/releases/latest">Download for Mac</a> ·
-  <a href="https://github.com/Reservegauge/ReserveGauge/releases/tag/windows-v0.1.8-preview.1">Windows preview</a>
+  <a href="https://github.com/Reservegauge/ReserveGauge/releases/tag/windows-v0.1.9-preview.1">Windows preview</a>
 </p>
 
 <p align="center">
@@ -52,7 +52,7 @@ With Node.js 18 or later:
 npx -y reservegauge --start
 ```
 
-Or [download the preview](https://github.com/Reservegauge/ReserveGauge/releases/tag/windows-v0.1.8-preview.1), unzip it and run `ReserveGauge.exe`. It is built for Windows 11 and is not code-signed yet, so SmartScreen will warn you before the first run.
+Or [download the preview](https://github.com/Reservegauge/ReserveGauge/releases/tag/windows-v0.1.9-preview.1), unzip it and run `ReserveGauge.exe`. It is built for Windows 11 and is not code-signed yet, so SmartScreen will warn you before the first run.
 
 The taskbar readings stay clear of your app icons. You can choose their size, spacing and position, or drag them along the taskbar. [windows/README.md](windows/README.md) covers setup, limits and building it yourself.
 

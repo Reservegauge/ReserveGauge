@@ -10,6 +10,14 @@ public static class Program
     [STAThread]
     public static void Main()
     {
+        // "ReserveGauge --forecast-backtest" from a terminal prints how each forecast method scored on this PC's history.
+        if (Environment.GetCommandLineArgs().Contains("--forecast-backtest", StringComparer.OrdinalIgnoreCase))
+        {
+            AttachConsole(-1);
+            var history = SnapshotReader.Read(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ReserveGauge", "snapshots.ndjson"));
+            Console.Out.Write(Environment.NewLine + ForecastBacktest.Describe(ForecastBacktest.Evaluate(history, DateTimeOffset.UtcNow)));
+            return;
+        }
         // A second launch opens the running copy's dashboard instead of drawing a second strip.
         using var openRequest = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\ReserveGauge.Windows.Open");
         using var onlyCopy = new Mutex(true, @"Local\ReserveGauge.Windows", out var first);
@@ -28,6 +36,7 @@ public static class Program
         };
 
         tray.DoubleClick += (_, _) => Show(dashboard);
+        AgentActivity.Start();
         var strip = new StripWindow();
         // A second click on the readings puts the dashboard away again.
         strip.Clicked += (_, _) => { if (dashboard.IsVisible) { dashboard.Hide(); } else { Show(dashboard); } };
@@ -46,6 +55,9 @@ public static class Program
         Forms.Application.Run(application);
         waiting.Unregister(null);
     }
+
+    [DllImport("kernel32.dll")]
+    private static extern bool AttachConsole(int processId);
 
     private static Forms.ContextMenuStrip CreateMenu(Forms.ApplicationContext application, DashboardWindow dashboard)
     {

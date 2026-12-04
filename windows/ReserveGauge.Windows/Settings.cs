@@ -15,6 +15,9 @@ internal enum StripSpacing { Tight, Normal, Roomy }
 /// <summary>One quota provider: how it is named, drawn and connected.</summary>
 internal sealed record ProviderInfo(string Key, string Name, string ShortName, string Colour, string LightColour, string Source, string HowToConnect)
 {
+    /// <summary>The short name the dashboard sections use, as the Mac's: Gemini quota is shown as Antigravity.</summary>
+    internal string DashboardName => Key == "gemini" ? "Antigravity" : ShortName;
+
     internal static readonly ProviderInfo[] All =
     [
         new("codex", "Codex", "Codex", "22D3EE", "0A5668", "app-server", "Install the Codex app or CLI and sign in."),
@@ -43,6 +46,14 @@ internal sealed class AppSettings
     public StripSize StripSize { get; set; }
     public StripSpacing StripSpacing { get; set; } = StripSpacing.Normal;
     public Dictionary<string, ProviderSettings> Providers { get; set; } = new();
+    /// <summary>Dashboard sections switched off, by key, as the Mac's hiddenDashboardSections. Empty shows them all.</summary>
+    public List<string> HiddenSections { get; set; } = [];
+
+    /// <summary>The Mac's dashboard sections that Windows has, in dashboard order, with the Mac's labels.</summary>
+    internal static readonly (string Key, string Label)[] Sections =
+        [("agents", "Agents"), ("forecast", "Forecast"), ("scenarios", "What-ifs"), ("recommendations", "Recommendations"), ("extraUsage", "Extra usage"), ("trends", "Trends"), ("dailyUsage", "Daily usage")];
+
+    internal bool Shows(string section) => !HiddenSections.Contains(section);
 
     private static readonly string FilePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ReserveGauge", "settings.json");
     internal static AppSettings Current { get; } = Load(FilePath);

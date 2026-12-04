@@ -34,7 +34,10 @@ public sealed class StripWindow : Window
 
     public StripWindow()
     {
-        WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize; AllowsTransparency = true;
+        WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize;
+        // Composited by the graphics card, not a layered window: a layered window is redrawn whole on the processor
+        // for every frame of the working-mark animation. The desktop compositor blends the transparent parts.
+        SourceInitialized += (_, _) => Compositor.SeeThrough(this);
         Background = Media.Brushes.Transparent; ShowInTaskbar = false; Topmost = true; ShowActivated = false;
         SizeToContent = SizeToContent.WidthAndHeight;
         Taskbar.KeepOutOfAltTab(this);
@@ -55,6 +58,7 @@ public sealed class StripWindow : Window
         Loaded += (_, _) => Dispatcher.BeginInvoke(Place, DispatcherPriority.ContextIdle);
         // The taskbar reclaims z-order when it is clicked, so re-assert topmost. The same tick follows
         // the tray as it grows and shrinks, and hides the strip behind full-screen apps.
+        Taskbar.WatchWindows();
         var follow = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         follow.Tick += (_, _) =>
         {
@@ -62,6 +66,12 @@ public sealed class StripWindow : Window
             if (Taskbar.IsLight() != light) { light = !light; Paint(); Update(shown); } else { Place(); }
         };
         follow.Start();
+        AgentActivity.Changed += (_, _) => Update(shown);
+        // Energy Saver turning on or off changes whether the marks move.
+        Microsoft.Win32.SystemEvents.PowerModeChanged += (_, e) =>
+        {
+            if (e.Mode == Microsoft.Win32.PowerModes.StatusChange) { Dispatcher.BeginInvoke(() => Update(shown)); }
+        };
     }
 
     internal void Update(IReadOnlyList<Snapshot> snapshots)
@@ -70,6 +80,7 @@ public sealed class StripWindow : Window
         var chosen = AppSettings.Current.StripSize;
         StripSize[] offered = chosen == StripSize.Auto ? [StripSize.Full, StripSize.Short, StripSize.Compact, StripSize.Tiny] : [chosen];
         looks = offered.Select(size => Cells(snapshots, light, size)).ToArray();
+        Animate();
         cells.Content = looks[0];
         UpdateLayout();
         Place();
@@ -109,6 +120,14 @@ public sealed class StripWindow : Window
         Update(shown);
     }
 
+    /// <summary>Whether working marks move: not with Windows animations off, as the Mac honours Reduce Motion, and not
+    /// with Energy Saver on, when the battery matters more than the effect. Either way they still show solid colour.</summary>
+    private static bool Moving => SystemParameters.ClientAreaAnimation && !Power.SavingEnergy();
+
+    /// <summary>Runs the rising ink only while it can be seen: a working mark is shown and the strip is on screen.</summary>
+    private void Animate() => Logos.RunTide(Visibility == Visibility.Visible && Moving
+        && Shown(AppSettings.Current, shown).Any(p => AgentActivity.For(p.Key).State == AgentState.Working));
+
     /// <summary>The providers chosen for the taskbar that have ever given a reading. One that was never
     /// connected would only take room from the app icons; the dashboard says how to connect it.</summary>
     internal static IEnumerable<ProviderInfo> Shown(AppSettings settings, IReadOnlyList<Snapshot> snapshots) =>
@@ -136,7 +155,11 @@ public sealed class StripWindow : Window
             };
             // The smaller looks move what they leave out into the tooltip.
             var tip = latest is null || size is StripSize.Full or StripSize.Auto ? provider.Name : $"{provider.Name}: {percent} {settings.Noun} · {window} · {reset}";
-            Add(row, tip, Logos.For(provider.Key, light), value, caption, light, size == StripSize.Tiny);
+            // As on the Mac's menu bar, a mark takes its colour, and the rising tide, only while that provider's agents work.
+            var activity = AgentActivity.For(provider.Key);
+            var working = activity.State == AgentState.Working;
+            if (working) { tip += activity.Count > 1 ? $", {activity.Count} agents working" : ", agent working"; }
+            Add(row, tip, Logos.Strip(provider.Key, light, working, Moving), value, caption, light, size == StripSize.Tiny);
         }
         // With nothing selected the strip must stay visible, or there is nothing left to click.
         if (row.Children.Count == 0) { Add(row, "Open ReserveGauge", Logos.Mark(OpenMark, light ? Theme.Brush("2F5FD0") : Theme.Accent), "Open", null, light, size == StripSize.Tiny); }
@@ -164,6 +187,7 @@ public sealed class StripWindow : Window
         };
         // A fill that cannot be seen still takes the pointer, so the tooltip shows over the gaps too.
         var cell = new StackPanel { Margin = new Thickness(side, 0, side, 0), VerticalAlignment = VerticalAlignment.Center, ToolTip = name, Background = Media.Brushes.Transparent };
+        System.Windows.Automation.AutomationProperties.SetName(cell, name);
         // Stacked cells share one width, so marks and dividers fall at even intervals whatever the numbers are.
         if (stacked) { cell.MinWidth = 20; }
         cell.Children.Add(top);
@@ -185,7 +209,7 @@ public sealed class StripWindow : Window
             return new System.Drawing.Size((int)Math.Ceiling(size.X), (int)Math.Ceiling(size.Y));
         }
         var spot = Taskbar.Locate(looks.Select(Pixels).ToArray(), new WindowInteropHelper(this).Handle);
-        if (spot is not { } found) { Visibility = Visibility.Hidden; return; }
+        if (spot is not { } found) { Visibility = Visibility.Hidden; Animate(); return; }
         // Off the taskbar there is app content behind the readings, so they need their own backing.
         if (found.Off != floating) { floating = found.Off; Paint(); }
         var chosen = looks[found.Look];
@@ -193,7 +217,52 @@ public sealed class StripWindow : Window
         var position = target.TransformFromDevice.Transform(new System.Windows.Point(found.At.X, found.At.Y));
         Left = position.X; Top = position.Y;
         Visibility = Visibility.Visible;
+        Animate();
         // Raising the strip while its menu is open would draw it over the menu.
-        if (ContextMenu?.IsOpen != true) { Topmost = false; Topmost = true; }
+        if (ContextMenu?.IsOpen != true && Taskbar.Covers(new WindowInteropHelper(this).Handle)) { Topmost = false; Topmost = true; }
     }
+}
+
+internal static class Power
+{
+    /// <summary>Whether Windows' Energy Saver (Battery Saver) is on.</summary>
+    internal static bool SavingEnergy() => GetSystemPowerStatus(out var status) && status.SystemStatusFlag == 1;
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct SystemPowerStatus
+    {
+        public byte ACLineStatus, BatteryFlag, BatteryLifePercent, SystemStatusFlag;
+        public int BatteryLifeTime, BatteryFullLifeTime;
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern bool GetSystemPowerStatus(out SystemPowerStatus status);
+}
+
+/// <summary>A borderless window whose transparent pixels show what is behind it, drawn on the graphics card.</summary>
+internal static class Compositor
+{
+    internal static void SeeThrough(Window window)
+    {
+        var handle = new WindowInteropHelper(window).Handle;
+        HwndSource.FromHwnd(handle)!.CompositionTarget.BackgroundColor = Media.Colors.Transparent;
+        var all = new Margins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+        _ = DwmExtendFrameIntoClientArea(handle, ref all);
+        // No rounded corners or system border: the strip draws its own.
+        var square = 1;
+        _ = DwmSetWindowAttribute(handle, CornerPreference, ref square, sizeof(int));
+        var none = unchecked((int)0xFFFFFFFE);
+        _ = DwmSetWindowAttribute(handle, BorderColour, ref none, sizeof(int));
+    }
+
+    private const int CornerPreference = 33, BorderColour = 34;
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct Margins { public int Left, Right, Top, Bottom; }
+
+    [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+    private static extern int DwmExtendFrameIntoClientArea(nint window, ref Margins margins);
+
+    [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(nint window, int attribute, ref int value, int size);
 }

@@ -4,13 +4,28 @@ using System.Text.Json;
 
 namespace ReserveGauge.Windows;
 
-internal sealed record Snapshot(string Provider, DateTimeOffset Timestamp, DateTimeOffset ResetAt, double UsedPercent, double RemainingPercent, double WindowDurationMins, double[]? ReportedWindows = null, bool? BridgeUsesLock = null, double[]? IdleWindows = null)
+/// <param name="LowConfidence">The writer marked the reading as an estimate; the Mac keeps those out of forecast evidence.</param>
+internal sealed record Snapshot(string Provider, DateTimeOffset Timestamp, DateTimeOffset ResetAt, double UsedPercent, double RemainingPercent, double WindowDurationMins, double[]? ReportedWindows = null, bool? BridgeUsesLock = null, double[]? IdleWindows = null, bool LowConfidence = false)
 { internal string WindowLabel => WindowDurationMins < 1_440 ? $"{Math.Round(WindowDurationMins / 60):0}h" : $"{Math.Round(WindowDurationMins / 1_440):0}d"; }
 
 internal enum PaceStatus { NoData, Safe, Watch, Risky, LimitLikely, Limited }
 
-/// <param name="Early">A multi-day window judged on less than 18 hours of history, as the Mac requires for daily pace.</param>
-internal sealed record ForecastAssessment(PaceStatus Status, double? ProjectedUsed, double? HoursToLimit, bool Early = false);
+/// <summary>What a forecast rests on, as the Mac's Smart basis labels it.</summary>
+internal enum ForecastBasis { Pace, UsualPattern, RecentDailyPace }
+
+/// <param name="HoursToLimit">From now, when the limit arrives before the reset.</param>
+/// <param name="Confidence">"Low", "Medium" or "High": how much data the forecast had, not how accurate it is.</param>
+/// <param name="EvidenceStart">For the usual pattern, the span of quota history it was learnt from.</param>
+/// <param name="RunOut">When the projection crosses 100% before the reset.</param>
+internal sealed record ForecastAssessment(PaceStatus Status, double? ProjectedUsed, double? HoursToLimit, string Confidence = "Low",
+    ForecastBasis Basis = ForecastBasis.Pace, DateTimeOffset? EvidenceStart = null, DateTimeOffset? EvidenceEnd = null, DateTimeOffset? RunOut = null)
+{
+    /// <summary>The Mac's evidence line: "Based on recent daily pace", "Based on usage across N days", or nothing.</summary>
+    internal string? Evidence => Basis == ForecastBasis.RecentDailyPace ? "Based on recent daily pace"
+        : EvidenceStart is { } start && EvidenceEnd is { } end && end > start
+            ? $"Based on usage across {Math.Max(1, (int)Math.Ceiling((end - start).TotalDays))} {(Math.Ceiling((end - start).TotalDays) <= 1 ? "day" : "days")}"
+            : null;
+}
 
 /// <summary>One quota window of one provider: its latest reading and where it is heading.</summary>
 internal sealed record QuotaWindow(Snapshot Latest, ForecastAssessment Forecast)
@@ -30,42 +45,196 @@ internal sealed record QuotaWindow(Snapshot Latest, ForecastAssessment Forecast)
                     ? newest - item.Latest.Timestamp < TimeSpan.FromHours(2)
                     : report.ReportedWindows!.Contains(item.Latest.WindowDurationMins)))
             .OrderBy(item => item.Latest.WindowDurationMins)
-            .Select(item => new QuotaWindow(item.Latest, ReserveGauge.Windows.Forecast.Assess(item.Series)))
+            .Select(item => new QuotaWindow(item.Latest, ReserveGauge.Windows.Forecast.Assess(item.Series, current)))
             .ToList();
     }
 }
 
 internal static class Forecast
 {
-    /// <summary>Burn rate over a recent span of the current window. Two readings a minute apart would
-    /// turn a single percentage tick into "limit within the hour", so at least 15 minutes are needed.</summary>
-    internal static ForecastAssessment Assess(IEnumerable<Snapshot> series)
+    // The Mac's Smart forecast (ForecastEngine, RecentQuotaForecast and AppState, v1.0.135), for one window's readings.
+
+    /// <summary>A used-percent drop this large means the provider reset or corrected the window.</summary>
+    private const double ResetDrop = 12;
+    private static readonly TimeSpan ResetShift = TimeSpan.FromMinutes(10);
+    /// <summary>Windows only: the Mac extrapolates readings 36 seconds apart, which turns one percentage tick into
+    /// "limit within the hour". A burn rate here needs at least this span.</summary>
+    private static readonly TimeSpan ShortestSpan = TimeSpan.FromMinutes(15);
+
+    /// <summary>Short windows take the first viable pace of the last 1, 3 or 6 hours, then the window so far.
+    /// Weekly and monthly windows start from the pace since the window opened, use the recency-weighted pattern of the
+    /// last 14 days once two days are covered, and switch to the last day's pace when that runs out sooner.</summary>
+    internal static ForecastAssessment Assess(IEnumerable<Snapshot> readings, DateTimeOffset? at = null)
     {
-        var points = series.OrderBy(s => s.Timestamp).ToList();
-        var current = points[^1];
-        if (current.UsedPercent >= 99.5) { return new(PaceStatus.Limited, null, null); }
-        var lookback = TimeSpan.FromHours(current.WindowDurationMins < 1_440 ? 1 : 24);
-        var earlier = points.FirstOrDefault(s => current.Timestamp - s.Timestamp <= lookback && (s.ResetAt - current.ResetAt).Duration() < TimeSpan.FromMinutes(10));
-        var low = current.RemainingPercent <= 10;
-        if (earlier is null || current.Timestamp - earlier.Timestamp < TimeSpan.FromMinutes(15) || current.ResetAt <= current.Timestamp)
+        var all = readings.OrderBy(s => s.Timestamp).ToList();
+        if (all.Count == 0) { return new(PaceStatus.NoData, null, null); }
+        var now = at ?? all[^1].Timestamp;
+        var sorted = all.Where(s => s.Timestamp <= now).ToList();
+        if (sorted.Count == 0) { return new(PaceStatus.NoData, null, null); }
+        var cycle = LatestSeries(sorted);
+        var latest = cycle[^1];
+        var used = latest.UsedPercent;
+        if (latest.ResetAt <= now) { return new(PaceStatus.NoData, null, null); }
+        if (used >= 100) { return new(PaceStatus.Limited, 100, 0, "High"); }
+        var hoursLeft = (latest.ResetAt - now).TotalHours;
+        var isLong = latest.WindowDurationMins >= 1_440;
+
+        ForecastAssessment result;
+        if ((isLong ? SinceWindowStart(cycle) : RecentBurn(cycle)) is not { } burn)
         {
-            return new(low ? PaceStatus.Watch : PaceStatus.NoData, null, null);
+            // Not enough activity: the Mac holds the projection at the current figure; Windows shows no projection.
+            result = new(StatusFor(used), null, null);
         }
-        var burnPerHour = Math.Max(0, current.UsedPercent - earlier.UsedPercent) / (current.Timestamp - earlier.Timestamp).TotalHours;
-        var projected = current.UsedPercent + burnPerHour * (current.ResetAt - current.Timestamp).TotalHours;
-        var thin = current.WindowDurationMins >= 1_440 && current.Timestamp - earlier.Timestamp < TimeSpan.FromHours(18);
-        if (projected < 100) { return new(low || projected >= 90 ? PaceStatus.Watch : PaceStatus.Safe, projected, null, thin); }
-        var hours = (100 - current.UsedPercent) / burnPerHour;
-        return new(hours < 1 ? PaceStatus.LimitLikely : PaceStatus.Risky, projected, hours, thin);
+        else if (burn.PerHour <= 0.01)
+        {
+            result = new(StatusFor(used), used, null, Confidence(burn.Samples));
+        }
+        else
+        {
+            var projected = used + burn.PerHour * hoursLeft;
+            var toLimit = (100 - used) / burn.PerHour;
+            var before = toLimit < hoursLeft;
+            var status = toLimit < 1 && before ? PaceStatus.LimitLikely : projected > 100 ? PaceStatus.Risky : projected >= 80 ? PaceStatus.Watch : PaceStatus.Safe;
+            result = new(status, projected, before ? toLimit : null, Confidence(burn.Samples), RunOut: before ? now.AddHours(toLimit) : null);
+        }
+        if (!isLong) { return result; }
+
+        if (UsualPattern(latest, sorted, now) is { } pattern)
+        {
+            var runOut = RunOutOnLine(now, used, pattern.Projected, latest.ResetAt);
+            result = result with
+            {
+                ProjectedUsed = pattern.Projected, RunOut = runOut, HoursToLimit = runOut is { } r ? (r - now).TotalHours : null,
+                Confidence = pattern.Days >= 7 ? "High" : "Medium", Basis = ForecastBasis.UsualPattern,
+                EvidenceStart = pattern.Start, EvidenceEnd = pattern.End,
+            };
+        }
+        // A week has room to spare, so long windows only warn when the projection lands within 5% of the cap.
+        result = result with { Status = WeeklyStatus(result.ProjectedUsed ?? used, used) };
+        return RecentDailyPace(result, sorted, used, latest.ResetAt, now);
+    }
+
+    /// <summary>The most recent run of readings, split where the used figure drops sharply or the reset time moves.</summary>
+    internal static List<Snapshot> LatestSeries(IReadOnlyList<Snapshot> sorted)
+    {
+        var start = 0;
+        for (var i = 1; i < sorted.Count; i++)
+        {
+            if (sorted[i].UsedPercent < sorted[i - 1].UsedPercent - ResetDrop || (sorted[i].ResetAt - sorted[i - 1].ResetAt).Duration() > ResetShift) { start = i; }
+        }
+        return sorted.Skip(start).ToList();
+    }
+
+    private static (double PerHour, int Samples)? SinceWindowStart(IReadOnlyList<Snapshot> cycle)
+    {
+        if (cycle.Count < 2) { return null; }
+        var latest = cycle[^1];
+        var hours = (latest.Timestamp - latest.ResetAt.AddMinutes(-latest.WindowDurationMins)).TotalHours;
+        return hours > 0.01 ? (latest.UsedPercent / hours, cycle.Count) : null;
+    }
+
+    private static (double PerHour, int Samples)? RecentBurn(IReadOnlyList<Snapshot> cycle)
+    {
+        if (cycle.Count < 2) { return null; }
+        var latest = cycle[^1];
+        foreach (var lookback in new[] { 1, 3, 6 })
+        {
+            var inWindow = cycle.Where(s => s.Timestamp >= latest.Timestamp.AddHours(-lookback)).ToList();
+            var span = latest.Timestamp - inWindow[0].Timestamp;
+            if (inWindow.Count >= 2 && span >= ShortestSpan) { return ((latest.UsedPercent - inWindow[0].UsedPercent) / span.TotalHours, inWindow.Count); }
+        }
+        return SinceWindowStart(cycle);
+    }
+
+    private static PaceStatus StatusFor(double used) => used >= 100 ? PaceStatus.Limited : used >= 80 ? PaceStatus.Watch : PaceStatus.Safe;
+
+    internal static PaceStatus WeeklyStatus(double projected, double used) =>
+        used >= 100 ? PaceStatus.Limited : projected > 100 ? PaceStatus.Risky : projected >= 95 ? PaceStatus.Watch : PaceStatus.Safe;
+
+    /// <summary>The Mac's input confidence from the number of readings behind a pace.</summary>
+    internal static string Confidence(int samples) => samples < 5 ? "Low" : samples >= 24 ? "High" : "Medium";
+
+    /// <summary>Where a straight line from (now, used) to (reset, projected) crosses 100%; null unless before the reset.</summary>
+    internal static DateTimeOffset? RunOutOnLine(DateTimeOffset now, double used, double projected, DateTimeOffset reset)
+    {
+        if (projected <= 100 || used >= 100 || projected <= used) { return null; }
+        var at = now + (reset - now) * ((100 - used) / (projected - used));
+        return at < reset ? at : null;
+    }
+
+    /// <summary>Quota-percentage deltas from the latest 14 days, including partial cycles, with a seven-day half-life.
+    /// Gaps over a day and reset jumps are never counted as idle time or burn, and a correction followed by a rebound
+    /// counts only progress beyond the previous high. Needs two observed days.</summary>
+    internal static (double Projected, DateTimeOffset Start, DateTimeOffset End, double Days)? UsualPattern(Snapshot current, IReadOnlyList<Snapshot> history, DateTimeOffset now)
+    {
+        var duration = current.WindowDurationMins;
+        if (duration < 6 * 1_440 || current.LowConfidence || current.Timestamp > now || now - current.Timestamp > TimeSpan.FromHours(1) || current.ResetAt <= now) { return null; }
+        var cutoff = now.AddDays(-14);
+        // Duplicate observations merge, so how often a reading is taken cannot change the estimate.
+        var readings = history.Where(s => !s.LowConfidence && s.Timestamp <= current.Timestamp && Math.Abs(s.WindowDurationMins - duration) <= 1)
+            .GroupBy(s => s.Timestamp).Select(g => g.MaxBy(s => s.UsedPercent)!).OrderBy(s => s.Timestamp).ToList();
+        if (readings.Count < 2) { return null; }
+        var decay = Math.Log(2) / (7 * 86_400);
+        double weightedBurn = 0, weightedSeconds = 0, covered = 0;
+        DateTimeOffset? first = null, last = null;
+        var highWater = readings[0].UsedPercent;
+        for (var i = 1; i < readings.Count; i++)
+        {
+            var (a, b) = (readings[i - 1], readings[i]);
+            var seconds = (b.Timestamp - a.Timestamp).TotalSeconds;
+            if ((a.ResetAt - b.ResetAt).Duration() > ResetShift) { highWater = b.UsedPercent; continue; }
+            var previousHigh = highWater;
+            highWater = Math.Max(highWater, b.UsedPercent);
+            if (seconds <= 0 || seconds > 86_400 || b.Timestamp <= cutoff
+                || a.Timestamp < a.ResetAt.AddMinutes(-duration - 60) || b.Timestamp > b.ResetAt) { continue; }
+            var start = a.Timestamp > cutoff ? a.Timestamp : cutoff;
+            var end = b.Timestamp;
+            // The exponential weight is integrated over the interval rather than applied per reading.
+            var weight = (Math.Exp(decay * (end - now).TotalSeconds) - Math.Exp(decay * (start - now).TotalSeconds)) / decay;
+            weightedBurn += (highWater - previousHigh) / seconds * weight;
+            weightedSeconds += weight;
+            covered += (end - start).TotalSeconds;
+            first = first is { } f && f < start ? f : start;
+            last = last is { } l && l > end ? l : end;
+        }
+        if (covered < 2 * 86_400 || weightedSeconds <= 0 || first is null || last is null) { return null; }
+        var projected = current.UsedPercent + weightedBurn / weightedSeconds * (current.ResetAt - now).TotalSeconds;
+        return (projected, first.Value, last.Value, covered / 86_400);
+    }
+
+    /// <summary>The Mac's conservative choice: a sustained last day (18 of the latest 24 hours, same quota) replaces
+    /// the usual forecast when it runs out sooner, or ends higher where neither runs out.</summary>
+    private static ForecastAssessment RecentDailyPace(ForecastAssessment usual, IReadOnlyList<Snapshot> sorted, double used, DateTimeOffset reset, DateTimeOffset now)
+    {
+        if (usual.Status is PaceStatus.Limited or PaceStatus.NoData || reset <= now) { return usual; }
+        var usualEnd = usual.ProjectedUsed ?? used;
+        var matching = sorted.Where(s => !s.LowConfidence && (s.ResetAt - reset).Duration() <= ResetShift).ToList();
+        if (matching.Count == 0 || now - matching[^1].Timestamp > TimeSpan.FromHours(1)) { return usual; }
+        var cycle = LatestSeries(matching);
+        var latest = cycle[^1];
+        var windowStart = latest.ResetAt.AddMinutes(-latest.WindowDurationMins);
+        var start = cycle.FirstOrDefault(s => s.Timestamp >= latest.Timestamp.AddDays(-1) && s.Timestamp >= windowStart);
+        if (start is null || latest.Timestamp - start.Timestamp < TimeSpan.FromHours(18) || latest.UsedPercent < start.UsedPercent) { return usual; }
+        var rate = (latest.UsedPercent - start.UsedPercent) / (latest.Timestamp - start.Timestamp).TotalHours;
+        var recentEnd = used + rate * (reset - now).TotalHours;
+        var recentOut = RunOutOnLine(now, used, recentEnd, reset);
+        if (usual.RunOut is { } usualOut ? recentOut is null || recentOut >= usualOut : recentOut is null && recentEnd <= usualEnd) { return usual; }
+        return usual with
+        {
+            Status = WeeklyStatus(recentEnd, used), ProjectedUsed = recentEnd, RunOut = recentOut,
+            HoursToLimit = recentOut is { } r ? (r - now).TotalHours : null, Confidence = "Medium", Basis = ForecastBasis.RecentDailyPace,
+        };
     }
 
     /// <summary>"runs out Wed 01:01 · 1d 5h early", worded as on the Mac; null unless the limit arrives before the reset.</summary>
-    internal static string? RunOut(QuotaWindow window)
+    internal static string? RunOut(QuotaWindow window) =>
+        RunOutAt(window) is { } at ? $"runs out {at.ToLocalTime().ToString("ddd HH:mm", CultureInfo.InvariantCulture)} · {Span(window.Latest.ResetAt - at)} early" : null;
+
+    /// <summary>When the quota hits its limit at the current pace; null unless that is before the reset.</summary>
+    internal static DateTimeOffset? RunOutAt(QuotaWindow window)
     {
-        if (window.Forecast.HoursToLimit is not { } hours) { return null; }
-        var at = window.Latest.Timestamp.AddHours(hours);
-        var early = window.Latest.ResetAt - at;
-        return early <= TimeSpan.Zero ? null : $"runs out {at.ToLocalTime().ToString("ddd HH:mm", CultureInfo.InvariantCulture)} · {Span(early)} early";
+        var at = window.Forecast.RunOut ?? (window.Forecast.HoursToLimit is { } hours ? window.Latest.Timestamp.AddHours(hours) : null);
+        return at < window.Latest.ResetAt ? at : null;
     }
 
     internal static string Span(TimeSpan left) =>
@@ -103,6 +272,7 @@ internal static class History
             var recent = new List<(DateTimeOffset At, string Line)>();
             var hourly = new Dictionary<(string, double, long), (DateTimeOffset At, string Line)>();
             (DateTimeOffset At, bool Locked)? bridge = null;
+            var read = 0;
             using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
                 if (file.Length <= whenLargerThan) { return; }
@@ -113,6 +283,7 @@ internal static class History
                 while (reader.ReadLine() is { } line)
                 {
                     if (SnapshotReader.Parse(line) is not { } reading) { continue; }
+                    read++;
                     if (reading.BridgeUsesLock is { } locked && (bridge is null || reading.Timestamp >= bridge.Value.At))
                     {
                         bridge = (reading.Timestamp, locked);
@@ -127,6 +298,8 @@ internal static class History
             // A separately installed legacy status-line bridge does not take the lease.
             // Leave its history alone until the updated bridge has written a reading.
             if (bridge is { Locked: false }) { return; }
+            // Nothing has aged out since the last pass: rewriting the same lines would only wear the disk.
+            if (hourly.Count + recent.Count == read) { return; }
             // Windows needs the data handle closed before replacement. The separate
             // writer lock is still held until the replacement has completed.
             var temporary = path + ".tmp";
@@ -177,7 +350,8 @@ internal static class SnapshotReader
                 && Number(root, "remainingPercent") is >= 0 and <= 100 and { } remaining
                 && Number(root, "windowDurationMins") is > 0 and { } duration && double.IsFinite(duration)
                 ? new Snapshot(provider, timestamp, resetAt, used, remaining, duration, Windows(root, "reportedWindows"),
-                    Text(root, "source") == "claude.statusline" ? Number(root, "historyLock") == 1 : null, Windows(root, "idleWindows"))
+                    Text(root, "source") == "claude.statusline" ? Number(root, "historyLock") == 1 : null, Windows(root, "idleWindows"),
+                    Text(root, "sourceConfidence") == "low")
                 : null;
         }
         catch (JsonException) { return null; }

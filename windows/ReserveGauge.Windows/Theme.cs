@@ -56,6 +56,21 @@ internal static class Theme
     internal static TextBlock Label(string text, double size, Media.Brush colour, bool bold = false) =>
         new() { Text = text, FontSize = size, Foreground = colour, FontWeight = bold ? FontWeights.SemiBold : FontWeights.Normal, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
 
+    /// <summary>Figures in fixed-width digits, as the Mac's monoNumber, so percentages and times line up as they change.</summary>
+    internal static TextBlock Number(string text, double size, Media.Brush colour, bool bold = false)
+    {
+        var label = Label(text, size, colour, bold);
+        label.FontFamily = Numbers;
+        label.TextWrapping = TextWrapping.NoWrap;
+        System.Windows.Documents.Typography.SetNumeralAlignment(label, FontNumeralAlignment.Tabular);
+        return label;
+    }
+
+    internal static readonly Media.FontFamily Numbers = new("Segoe UI Variable Display, Segoe UI");
+
+    internal static TextBlock Glyph(string glyph, double size, Media.Brush colour) =>
+        new() { Text = glyph, FontFamily = Icons, FontSize = size, Foreground = colour, VerticalAlignment = VerticalAlignment.Center };
+
     internal static Border CardOf(UIElement child) =>
         new() { Background = Card, BorderBrush = Stroke, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(12), Padding = new Thickness(14, 12, 14, 12), Margin = new Thickness(0, 0, 0, 12), Child = child };
 
@@ -78,7 +93,9 @@ internal static class Theme
     {
         var box = new System.Windows.Controls.CheckBox { Content = label.Length == 0 ? null : label, IsChecked = value, Style = (Style)Resources["Tick"] };
         System.Windows.Automation.AutomationProperties.SetName(box, name);
-        box.Click += (_, _) => changed(box.IsChecked == true);
+        // Checked and Unchecked, not Click, so a screen reader or other UI Automation toggle saves too.
+        box.Checked += (_, _) => changed(true);
+        box.Unchecked += (_, _) => changed(false);
         return box;
     }
 
