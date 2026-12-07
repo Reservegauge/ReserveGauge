@@ -293,6 +293,33 @@ Check("an agent that stops reads as finished, not idle", AgentScan.Next(AgentSta
 Check("finished stays until the next run", AgentScan.Next(AgentState.Finished, 0) == AgentState.Finished && AgentScan.Next(AgentState.Finished, 2) == AgentState.Working);
 Check("nothing seen yet stays idle", AgentScan.Next(AgentState.Idle, 0) == AgentState.Idle);
 
+// Gemini: Antigravity (its own CLI, or run by T3 Code) logs each step to brain/<id>/.system_generated/logs/transcript.jsonl.
+// Step lines are shaped like real ones; the turn is over only after a finished reply that calls no tools.
+var geminiRoot = Path.Combine(Path.GetTempPath(), "rg-gemini-" + Guid.NewGuid().ToString("N"));
+var geminiLogs = Path.Combine(geminiRoot, "antigravity-acp", "brain", "c0ffee", ".system_generated", "logs");
+Directory.CreateDirectory(Path.Combine(geminiLogs, "chunks", "transcript"));
+var geminiPath = Path.Combine(geminiLogs, "transcript.jsonl");
+const string promptStep = """{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"run the benchmark"}""";
+const string toolCallStep = """{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"m","thinking":"t","tool_calls":[{"name":"run_command"}]}""";
+const string toolRunningStep = """{"step_index":2,"source":"MODEL","type":"GENERIC","status":"RUNNING","content":"python bench.py"}""";
+const string toolOutputStep = """{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"done in 94 s"}""";
+const string replyStep = """{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"m","content":"All finished."}""";
+bool MidTurnAfter(params string[] steps) { File.WriteAllText(geminiPath, string.Join("\n", steps) + "\n"); return AgentScan.GeminiMidTurn(geminiPath); }
+Check("Gemini thinking after a prompt is mid-turn", MidTurnAfter(promptStep));
+Check("Gemini waiting on a long tool call is mid-turn", MidTurnAfter(promptStep, toolCallStep));
+Check("Gemini with a tool still running is mid-turn", MidTurnAfter(promptStep, toolCallStep, toolRunningStep));
+Check("Gemini reading a tool's output is mid-turn", MidTurnAfter(promptStep, toolCallStep, toolOutputStep));
+Check("Gemini's final reply ends the turn", !MidTurnAfter(promptStep, toolCallStep, toolOutputStep, replyStep));
+File.WriteAllText(geminiPath, promptStep + "\n" + toolCallStep[..40]);
+Check("a Gemini step still being written is mid-turn", AgentScan.GeminiMidTurn(geminiPath));
+Check("a missing Gemini transcript is not mid-turn", !AgentScan.GeminiMidTurn(Path.Combine(geminiLogs, "missing.jsonl")));
+File.WriteAllText(Path.Combine(geminiLogs, "chunks", "transcript", "00000001.jsonl"), toolCallStep);
+File.SetLastWriteTimeUtc(geminiPath, agentNow - TimeSpan.FromMinutes(4));
+Check("a quiet Gemini conversation is found by its nested transcript only",
+    AgentScan.Recent(geminiRoot, AgentScan.GeminiTranscript, agentNow, HookSessions.Quiet) is [var found] && found.Path == geminiPath);
+Check("Gemini activity is watched, not quota only", AgentActivity.Watches("gemini"));
+Directory.Delete(geminiRoot, recursive: true);
+
 // Usage history: synthetic transcripts in a temporary home, read in UTC so day boundaries are fixed.
 var usageRoot = Path.Combine(Path.GetTempPath(), "rg-usage-" + Guid.NewGuid().ToString("N"));
 var usageNow = new DateTimeOffset(2026, 12, 3, 12, 0, 0, TimeSpan.Zero);

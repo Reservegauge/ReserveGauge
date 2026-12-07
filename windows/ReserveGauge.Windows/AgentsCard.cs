@@ -24,23 +24,68 @@ internal static class AgentScan
         Environment.GetEnvironmentVariable("CODEX_HOME") is { Length: > 0 } home ? home : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex"),
         "sessions");
 
+    /// <summary>Gemini agents run in Antigravity: its own CLI keeps conversations under ~/.gemini, and T3 Code runs
+    /// it with a data folder of its own.</summary>
+    internal static string[] GeminiRoots
+    {
+        get
+        {
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            return [Path.Combine(home, ".gemini"), Path.Combine(home, ".t3", "userdata", "providers", "antigravity")];
+        }
+    }
+
+    /// <summary>Antigravity logs each conversation's steps to brain/&lt;id&gt;/.system_generated/logs/transcript.jsonl.</summary>
+    internal const string GeminiTranscript = "transcript.jsonl";
+
     /// <summary>Transcripts touched within the window. Codex keeps old sessions in dated folders and resumes into them,
     /// so the whole tree is read; only Codex's rollout files count there. Unreadable folders count as nothing.</summary>
-    internal static int Active(string root, string prefix, DateTime nowUtc) => Recent(root, prefix, nowUtc).Count;
+    internal static int Active(string root, string prefix, DateTime nowUtc) => Recent(root, prefix + "*.jsonl", nowUtc).Count;
 
-    /// <summary>Each transcript touched within the window, with when.</summary>
-    internal static List<(string Path, DateTime WrittenUtc)> Recent(string root, string prefix, DateTime nowUtc)
+    /// <summary>Each transcript matching the pattern touched within the window (or <paramref name="within"/>), with when.</summary>
+    internal static List<(string Path, DateTime WrittenUtc)> Recent(string root, string pattern, DateTime nowUtc, TimeSpan? within = null)
     {
         try
         {
             if (!Directory.Exists(root)) { return []; }
             var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true };
-            return new DirectoryInfo(root).EnumerateFiles(prefix + "*.jsonl", options)
-                .Where(file => nowUtc - file.LastWriteTimeUtc < Window)
+            return new DirectoryInfo(root).EnumerateFiles(pattern, options)
+                .Where(file => nowUtc - file.LastWriteTimeUtc < (within ?? Window))
                 .Select(file => (file.FullName, file.LastWriteTimeUtc))
                 .ToList();
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return []; }
+    }
+
+    /// <summary>Whether an Antigravity conversation is part-way through a turn. A turn ends with the model's reply
+    /// that calls no tools; any other last step (the prompt, a tool call, its output, a step still running) means the
+    /// model is thinking or a tool is running, which can be quiet for minutes. A last line still being written counts
+    /// as mid-turn. Only the end of the file is read.</summary>
+    internal static bool GeminiMidTurn(string transcript)
+    {
+        try
+        {
+            using var file = new FileStream(transcript, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var length = (int)Math.Min(file.Length, 256 * 1024);
+            file.Seek(-length, SeekOrigin.End);
+            var buffer = new byte[length];
+            file.ReadExactly(buffer);
+            var lines = System.Text.Encoding.UTF8.GetString(buffer).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            // The first line may be cut off by the window.
+            if (lines.Length <= (file.Length > length ? 1 : 0)) { return false; }
+            try
+            {
+                using var document = JsonDocument.Parse(lines[^1]);
+                var step = document.RootElement;
+                if (step.ValueKind != JsonValueKind.Object) { return false; }
+                var finished = step.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String && type.GetString() == "PLANNER_RESPONSE"
+                    && step.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.String && status.GetString() == "DONE"
+                    && !(step.TryGetProperty("tool_calls", out var tools) && (tools.ValueKind == JsonValueKind.Object || tools.ValueKind == JsonValueKind.Array && tools.GetArrayLength() > 0));
+                return !finished;
+            }
+            catch (JsonException) { return true; }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException) { return false; }
     }
 
     /// <summary>Working while any agent runs; afterwards finished, until the next run. Idle only before any run was seen.</summary>
@@ -127,7 +172,7 @@ internal static class HookSessions
     }
 }
 
-/// <summary>Whether Claude Code and Codex agents are working, for as long as the app runs, so the taskbar strip can
+/// <summary>Whether Claude Code, Codex and Gemini (Antigravity) agents are working, for as long as the app runs, so the taskbar strip can
 /// show it while the dashboard is closed. The dashboard's Agents card reads the same answers.
 /// Windows reports each transcript write, so nothing runs while agents are idle: a timer runs only to notice that
 /// working agents have gone quiet, and a full scan once a minute catches anything a notification missed.</summary>
@@ -135,11 +180,14 @@ internal static class AgentActivity
 {
     internal sealed record Reading(AgentState State, int Count);
 
-    private sealed class Source(string key, string root, string prefix)
+    /// <summary>One folder of transcripts. <paramref name="keep"/> is how long a write is remembered: a minute, or for
+    /// Gemini as long as a quiet turn can still be running.</summary>
+    private sealed class Source(string key, string root, string pattern, TimeSpan keep)
     {
         internal string Key { get; } = key;
         internal string Root { get; } = root;
-        internal string Prefix { get; } = prefix;
+        internal string Pattern { get; } = pattern;
+        internal TimeSpan Keep { get; } = keep;
         internal FileSystemWatcher? Watcher { get; set; }
         /// <summary>When each recently written transcript was last written, from notifications and scans.</summary>
         internal ConcurrentDictionary<string, DateTime> Writes { get; } = new();
@@ -155,11 +203,12 @@ internal static class AgentActivity
     private static readonly ConcurrentDictionary<string, HookRecord> hooks = new(StringComparer.OrdinalIgnoreCase);
     private static FileSystemWatcher? hookWatcher;
     private static readonly Dictionary<(string, DateTime), bool> interruptions = [];
+    private static readonly Dictionary<(string, DateTime), bool> midTurns = [];
 
     /// <summary>Raised on the UI thread, and only when a provider's state or agent count changes.</summary>
     internal static event EventHandler? Changed;
 
-    internal static bool Watches(string provider) => provider is "claude" or "codex";
+    internal static bool Watches(string provider) => provider is "claude" or "codex" or "gemini";
 
     internal static Reading For(string provider) => current.TryGetValue(provider, out var reading) ? reading : Idle;
 
@@ -168,7 +217,11 @@ internal static class AgentActivity
     {
         if (dispatcher is not null) { return; }
         dispatcher = System.Windows.Threading.Dispatcher.CurrentDispatcher;
-        sources = [new("claude", AgentScan.ClaudeRoot, ""), new("codex", AgentScan.CodexRoot, "rollout-")];
+        sources = [
+            new("claude", AgentScan.ClaudeRoot, "*.jsonl", AgentScan.Window),
+            new("codex", AgentScan.CodexRoot, "rollout-*.jsonl", AgentScan.Window),
+            .. AgentScan.GeminiRoots.Select(root => new Source("gemini", root, AgentScan.GeminiTranscript, HookSessions.Quiet)),
+        ];
         quiet = new() { Interval = TimeSpan.FromSeconds(5) };
         quiet.Tick += (_, _) => Evaluate();
         var backstop = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
@@ -183,7 +236,7 @@ internal static class AgentActivity
         if (source.Watcher is not null || !Directory.Exists(source.Root)) { return; }
         try
         {
-            var watcher = new FileSystemWatcher(source.Root, source.Prefix + "*.jsonl")
+            var watcher = new FileSystemWatcher(source.Root, source.Pattern)
             {
                 IncludeSubdirectories = true,
                 NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName,
@@ -211,7 +264,7 @@ internal static class AgentActivity
         try
         {
             var now = DateTime.UtcNow;
-            var found = await Task.Run(() => sources.Select(source => AgentScan.Recent(source.Root, source.Prefix, now)).ToList());
+            var found = await Task.Run(() => sources.Select(source => AgentScan.Recent(source.Root, source.Pattern, now, source.Keep)).ToList());
             var records = await Task.Run(LoadHooks);
             hooks.Clear();
             foreach (var (file, record) in records) { hooks[file] = record; }
@@ -257,6 +310,19 @@ internal static class AgentActivity
             return stopped;
         }
     }
+
+    /// <summary>Conversations writing now, together with quiet ones whose last step says the turn is still going.
+    /// A transcript written in the last minute is busy, so only quieter ones are read, once per write.</summary>
+    private static int GeminiCount(Source source, DateTime now) => source.Writes.Count(pair =>
+    {
+        if (now - pair.Value < AgentScan.Window) { return true; }
+        if (!midTurns.TryGetValue((pair.Key, pair.Value), out var going))
+        {
+            if (midTurns.Count > 256) { midTurns.Clear(); }
+            midTurns[(pair.Key, pair.Value)] = going = AgentScan.GeminiMidTurn(pair.Key);
+        }
+        return going;
+    });
 
     private static string Normal(string path)
     {
@@ -317,18 +383,23 @@ internal static class AgentActivity
         var now = DateTime.UtcNow;
         var changed = false;
         var working = false;
+        var counts = new Dictionary<string, int>();
         foreach (var source in sources)
         {
             foreach (var (path, written) in source.Writes)
             {
-                if (now - written >= AgentScan.Window) { source.Writes.TryRemove(new KeyValuePair<string, DateTime>(path, written)); }
+                if (now - written >= source.Keep) { source.Writes.TryRemove(new KeyValuePair<string, DateTime>(path, written)); }
             }
-            var count = source.Key == "claude" ? ClaudeCount(source, now) : source.Writes.Count;
-            var before = For(source.Key);
+            var count = source.Key switch { "claude" => ClaudeCount(source, now), "gemini" => GeminiCount(source, now), _ => source.Writes.Count };
+            counts[source.Key] = counts.GetValueOrDefault(source.Key) + count;
+        }
+        foreach (var (key, count) in counts)
+        {
+            var before = For(key);
             var after = new Reading(AgentScan.Next(before.State, count), count);
             working |= after.State == AgentState.Working;
             if (after == before) { continue; }
-            current[source.Key] = after;
+            current[key] = after;
             changed = true;
         }
         // Only working agents can go quiet, so only they need watching for it.
@@ -337,7 +408,7 @@ internal static class AgentActivity
     }
 }
 
-/// <summary>The Mac popover's Agents card (v1.0.135): a row per dashboard provider. Codex and Claude Code show whether
+/// <summary>The Mac popover's Agents card (v1.0.135): a row per dashboard provider. Codex, Claude Code and Gemini show whether
 /// agents are working now and how many; the others are read for quota only. It redraws when AgentActivity changes,
 /// without rebuilding the page.</summary>
 internal sealed class AgentsCard : ContentControl
