@@ -21,11 +21,12 @@ final class MenuBarLogoTide {
         let positions = readings.enumerated().map { index, reading in
             (reading.provider, CGPoint(x: leading + (CGFloat(index) + 0.5) * width, y: title.midY + offset))
         }
-        update(in: button, positions: positions, working: working, animated: animated)
+        update(in: button, positions: positions, working: working, animated: animated, size: MenuBarMarks.stackedLogoSize)
     }
 
     func update(in view: NSView, positions: [(DisplayProvider, CGPoint)],
-                working: Set<DisplayProvider>, animated: Set<DisplayProvider>) {
+                working: Set<DisplayProvider>, animated: Set<DisplayProvider>,
+                size: CGFloat = MenuBarMarks.inlineLogoSize) {
         let visible = Set(positions.map { $0.0 })
         for provider in marks.keys.filter({ !visible.contains($0) }) {
             marks.removeValue(forKey: provider)?.layer.removeFromSuperlayer()
@@ -40,7 +41,11 @@ final class MenuBarLogoTide {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (provider, center) in positions {
-            guard let mark = marks[provider] ?? makeMark(for: provider, in: root) else { continue }
+            if let mark = marks[provider], mark.layer.bounds.width != size {
+                mark.layer.removeFromSuperlayer()
+                marks[provider] = nil
+            }
+            guard let mark = marks[provider] ?? makeMark(for: provider, in: root, size: size) else { continue }
             marks[provider] = mark
             mark.layer.position = center
             let ink = MenuBarMarks.activeColour(for: provider, dark: dark)
@@ -49,7 +54,7 @@ final class MenuBarLogoTide {
                 mark.tide.colors = [ink.withAlphaComponent(0).cgColor, ink.cgColor, ink.cgColor,
                                     ink.withAlphaComponent(0).cgColor]
                 mark.tide.isHidden = false
-                if mark.tide.animation(forKey: "inkTide") == nil { startTide(mark.tide) }
+                if mark.tide.animation(forKey: "inkTide") == nil { startTide(mark.tide, size: size) }
             } else {
                 mark.layer.backgroundColor = (working.contains(provider) ? ink : neutral).cgColor
                 mark.tide.isHidden = true
@@ -59,9 +64,8 @@ final class MenuBarLogoTide {
         CATransaction.commit()
     }
 
-    private func makeMark(for provider: DisplayProvider, in root: CALayer) -> Mark? {
-        guard let pixels = MenuBarMarks.logoMask(for: provider) else { return nil }
-        let size = MenuBarMarks.stackedLogoSize
+    private func makeMark(for provider: DisplayProvider, in root: CALayer, size: CGFloat) -> Mark? {
+        guard let pixels = MenuBarMarks.logoMask(for: provider, size: size) else { return nil }
         let layer = CALayer()
         layer.bounds = CGRect(x: 0, y: 0, width: size, height: size)
         let mask = CALayer()
@@ -83,9 +87,8 @@ final class MenuBarLogoTide {
         return Mark(layer: layer, tide: tide)
     }
 
-    private func startTide(_ tide: CAGradientLayer) {
+    private func startTide(_ tide: CAGradientLayer, size: CGFloat) {
         // The status item's layer tree increases y down the screen.
-        let size = MenuBarMarks.stackedLogoSize
         let rise = CAKeyframeAnimation(keyPath: "position.y")
         rise.values = [size * 2.6, size * 1.63, size * 1.36, CGFloat.zero]
         rise.keyTimes = [0, 0.44, 0.62, 1]

@@ -5,15 +5,17 @@ import SwiftUI
 /// One native title for the status item and its Settings preview.
 @MainActor
 enum MenuBarMarks {
-    static let stackedColumnWidth: CGFloat = 22
+    static let stackedColumnWidth: CGFloat = 26
     nonisolated static let stackedAlignmentOffset: CGFloat = -1.5
-    static let stackedLogoCenterOffset: CGFloat = 5
-    private static let stackedNumberCenterOffset: CGFloat = -6.5
+    static let stackedLogoCenterOffset = (stackedHeight - stackedLogoSize) / 2
+    private static let stackedNumberBaselineOffset: CGFloat = -10.25
     private static let stackedHeight: CGFloat = 24
-    static let stackedLogoSize: CGFloat = 12
+    nonisolated static let inlineLogoSize: CGFloat = 12
+    static let stackedLogoSize: CGFloat = 15
     private static let providerAttribute = NSAttributedString.Key("ReserveGaugeProvider")
-    private static let inlineLogoSpacer = NSImage(size: NSSize(width: stackedLogoSize, height: stackedLogoSize))
+    private static let inlineLogoSpacer = NSImage(size: NSSize(width: inlineLogoSize, height: inlineLogoSize))
     private static let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+    private static let stackedNumberFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .medium)
     private static let brandImages: [DisplayProvider: NSImage] = {
         let resources = Bundle.main.url(forResource: "ReserveGauge_ReserveGauge", withExtension: "bundle")
             .flatMap(Bundle.init(url:))
@@ -72,7 +74,7 @@ enum MenuBarMarks {
         title.enumerateAttribute(providerAttribute, in: NSRange(location: 0, length: title.length)) { value, range, _ in
             guard let key = value as? String, let provider = DisplayProvider(rawValue: key) else { return }
             let leading = title.attributedSubstring(from: NSRange(location: 0, length: range.location)).size().width
-            centres.append((provider, leading + stackedLogoSize / 2))
+            centres.append((provider, leading + inlineLogoSize / 2))
         }
         return centres
     }
@@ -87,16 +89,18 @@ enum MenuBarMarks {
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium),
                 .foregroundColor: NSColor.labelColor
             ]
+            var numberAttributes = attributes
+            numberAttributes[.font] = stackedNumberFont
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
             for (index, column) in columns.enumerated() {
                 let center = (CGFloat(index) + 0.5) * columnWidth
                 let value = String(column.reading.value.dropLast(column.reading.value.hasSuffix("%") ? 1 : 0))
-                let figure = NSAttributedString(string: value, attributes: attributes)
+                let figure = NSAttributedString(string: value, attributes: numberAttributes)
                 let line = CTLineCreateWithAttributedString(figure)
                 let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
                 context.textMatrix = .identity
                 context.textPosition = CGPoint(x: center - ink.midX,
-                                               y: size.height / 2 + stackedNumberCenterOffset - ink.midY)
+                                               y: size.height / 2 + stackedNumberBaselineOffset)
                 CTLineDraw(line, context)
 
                 if let icon = column.icon {
@@ -150,9 +154,9 @@ enum MenuBarMarks {
         context.endTransparencyLayer()
     }
 
-    static func logoMask(for provider: DisplayProvider) -> CGImage? {
+    static func logoMask(for provider: DisplayProvider, size: CGFloat) -> CGImage? {
         guard let icon = logo(for: provider) else { return nil }
-        let pixels = Int(stackedLogoSize * 2)
+        let pixels = Int(size * 2)
         guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
                                             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
                                             colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
@@ -161,7 +165,7 @@ enum MenuBarMarks {
         defer { NSGraphicsContext.restoreGraphicsState() }
         NSGraphicsContext.current = context
         context.cgContext.scaleBy(x: 2, y: 2)
-        icon.draw(in: NSRect(x: 0, y: 0, width: stackedLogoSize, height: stackedLogoSize))
+        icon.draw(in: NSRect(x: 0, y: 0, width: size, height: size))
         return bitmap.cgImage
     }
 

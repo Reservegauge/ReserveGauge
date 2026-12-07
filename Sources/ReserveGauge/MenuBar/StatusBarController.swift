@@ -27,9 +27,9 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
     private var tickTimer: Timer?
     private var hotKeyRef: EventHotKeyRef?
 
-    private let leadingMarkWidth = MenuBarMarks.stackedLogoSize + 4
+    private let leadingMarkWidth = MenuBarMarks.inlineLogoSize + 4
     private lazy var activitySpacers = (1...2).map { count in
-        NSImage(size: NSSize(width: CGFloat(count) * leadingMarkWidth, height: MenuBarMarks.stackedLogoSize))
+        NSImage(size: NSSize(width: CGFloat(count) * leadingMarkWidth, height: MenuBarMarks.inlineLogoSize))
     }
     private var completionPreview: Task<Void, Never>?
     private var claudeActivity: ToolActivity = .idle
