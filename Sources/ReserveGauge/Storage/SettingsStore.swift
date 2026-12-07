@@ -27,27 +27,42 @@ final class SettingsStore {
         writer.async { [self] in
             self.delayedWrite?.cancel()
             self.pending = settings
-            let item = DispatchWorkItem { [weak self] in self?.writePending() }
-            self.delayedWrite = item
-            self.writer.asyncAfter(deadline: .now() + 0.5, execute: item)
+            self.scheduleWrite(after: 0.5, retryOnFailure: true)
         }
     }
 
-    /// Drain any in-flight write, then persist the latest edit before Quit returns.
-    func flushPending() {
+    /// Drain any in-flight write and report whether the latest edit reached disk.
+    @discardableResult
+    func flushPending() -> Bool {
         writer.sync {
             delayedWrite?.cancel()
-            writePending()
+            return writePending()
         }
     }
 
-    private func writePending() {
+    private func scheduleWrite(after delay: TimeInterval, retryOnFailure: Bool) {
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if !self.writePending() && retryOnFailure {
+                self.scheduleWrite(after: 2, retryOnFailure: false)
+            }
+        }
+        delayedWrite = item
+        writer.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func writePending() -> Bool {
         delayedWrite = nil
-        guard let settings = pending else { return }
-        pending = nil
+        guard let settings = pending else { return true }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(settings) else { return }
-        try? data.write(to: url, options: .atomic)
+        do {
+            try encoder.encode(settings).write(to: url, options: .atomic)
+            pending = nil
+            return true
+        } catch {
+            AppLogger.shared.warn("Could not save ReserveGauge settings. Pending edits were retained.")
+            return false
+        }
     }
 }

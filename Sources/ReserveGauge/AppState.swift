@@ -506,6 +506,12 @@ final class AppState: ObservableObject {
         }
     }
 
+    func refreshManually() {
+        refreshAntigravityUsage(force: true)
+        refresh()
+        refreshCodexResetCredits()
+    }
+
     func refresh() {
         refreshAntigravityUsage()
         if refreshRunning { refreshPending = true; return }
@@ -838,13 +844,7 @@ final class AppState: ObservableObject {
     /// reading, then, for each window lacking one, appends an estimated snapshot
     /// so the predictor still shows Claude between live readings.
     nonisolated private static func augmentClaude(_ snaps: [UsageSnapshot], history: UsageHistory, now: Date, hideShort: Bool) -> [UsageSnapshot] {
-        for window in [WindowKind.fiveHour, .sevenDay, .weekly] {
-            if let live = snaps.first(where: { $0.provider == .claude && $0.windowKind == window
-                && ClaudeEstimator.liveSources.contains($0.source)
-                && now.timeIntervalSince($0.timestamp) < ClaudeEstimator.staleAfter }) {
-                ClaudeEstimator.calibrate(from: live, history: history)
-            }
-        }
+        ClaudeEstimator.calibrate(from: snaps, history: history, now: now)
         var result = snaps
         for est in ClaudeEstimator.estimatedSnapshots(history: history, now: now) {
             if hideShort && est.windowKind == .fiveHour { continue }
@@ -1052,7 +1052,7 @@ final class AppState: ObservableObject {
         settingsStore.scheduleSave(snapshot)
     }
 
-    func flushPendingSettings() {
+    func flushPendingSettings() -> Bool {
         settingsStore.flushPending()
     }
 

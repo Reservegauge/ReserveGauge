@@ -30,11 +30,7 @@ struct PopoverView: View {
         VStack(alignment: .leading, spacing: 0) {
             HeaderView(
                 onSettings: { showSettings = true },
-                onRefresh: {
-                    state.refreshAntigravityUsage(force: true)
-                    state.refresh()
-                    state.refreshCodexResetCredits()
-                }
+                onRefresh: state.refreshManually
             )
             .padding(14)
 

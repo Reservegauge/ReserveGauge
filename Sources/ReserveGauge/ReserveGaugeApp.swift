@@ -71,8 +71,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor
-    func applicationWillTerminate(_ notification: Notification) {
-        state?.flushPendingSettings()
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard state?.flushPendingSettings() == false else { return .terminateNow }
+
+        let alert = NSAlert()
+        alert.messageText = "Couldn’t save your settings"
+        alert.informativeText = "Keep ReserveGauge open, check that storage is available, then try quitting again."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Keep Open")
+        alert.addButton(withTitle: "Quit Without Saving")
+        return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
     }
 
     /// One-time consent for the menu-bar activity orb. We never edit the user's

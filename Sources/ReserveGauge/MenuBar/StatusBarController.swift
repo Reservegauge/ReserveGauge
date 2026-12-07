@@ -23,6 +23,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
     private var cancellable: AnyCancellable?
     private var activityCancellable: AnyCancellable?
     private var displayAccessibilityCancellable: AnyCancellable?
+    private var appearanceCancellable: AnyCancellable?
     private let logoTide = MenuBarLogoTide()
     private var tickTimer: Timer?
     private var hotKeyRef: EventHotKeyRef?
@@ -60,6 +61,9 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
             button.action = #selector(statusItemClicked)
             button.target = self
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])   // also catch right-click
+            appearanceCancellable = button.publisher(for: \.effectiveAppearance, options: [.new])
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.updateLogoTide() }
         }
 
         updateButton()
@@ -341,7 +345,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
     }
 
     @objc private func menuOpen() { showUI() }
-    @objc private func menuRefresh() { state.refresh(); state.refreshCodexResetCredits() }
+    @objc private func menuRefresh() { state.refreshManually() }
     @objc private func menuSnooze(_ sender: NSMenuItem) {
         if let secs = sender.representedObject as? Double {
             state.settings.notificationsSnoozedUntil = Date().addingTimeInterval(secs)

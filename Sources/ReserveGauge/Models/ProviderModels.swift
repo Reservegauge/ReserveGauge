@@ -85,7 +85,7 @@ enum WindowKind: String, Codable, CaseIterable, Hashable {
         switch durationMins {
         case 240...360: return .fiveHour          // ~300m
         case 9000...11000: return .sevenDay        // ~10080m
-        case 43000...45000: return .monthly        // ~43200-44640m
+        case 40000...45000: return .monthly        // 28–31 days, including calendar months
         default: return .unknown
         }
     }

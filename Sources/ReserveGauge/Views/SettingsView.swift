@@ -6,7 +6,9 @@ struct SettingsView: View {
     @EnvironmentObject var state: AppState
     var onBack: () -> Void
 
+    @State private var confirmingHistoryReset = false
     @State private var historyResetFailed = false
+    @State private var historyExportFailed = false
     @State private var bridgeMessage: String?
     @State private var notificationPermission: UNAuthorizationStatus?
 
@@ -35,6 +37,15 @@ struct SettingsView: View {
             }
         }
         .frame(width: Theme.popoverWidth, height: Theme.popoverHeight)
+        .alert("Reset history?", isPresented: $confirmingHistoryReset) {
+            Button("Cancel", role: .cancel) {}
+            Button("Export CSV", action: exportHistory)
+            Button("Reset history", role: .destructive) {
+                historyResetFailed = !state.resetLocalHistory()
+            }
+        } message: {
+            Text("This clears saved quota readings and forecast history on this Mac. Your provider session history stays in place.")
+        }
         .onAppear {
             state.refreshConnections()
             UNUserNotificationCenter.current().getNotificationSettings { settings in
@@ -454,19 +465,23 @@ struct SettingsView: View {
                 .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
             if !state.settings.demoMode {
                 HStack {
-                    smallButton("Export CSV") { state.exportCSV() }
+                    smallButton("Export CSV", action: exportHistory)
                     Spacer()
+                }
+                if historyExportFailed {
+                    Text("Couldn’t export a CSV. Check that the local data folder is writable and try again.")
+                        .font(.caption).foregroundStyle(.red)
                 }
                 DisclosureGroup {
                     HStack {
-                        smallButton("Reset history") { historyResetFailed = !state.resetLocalHistory() }
+                        smallButton("Reset history") { confirmingHistoryReset = true }
                         Spacer()
                     }
                     if historyResetFailed {
                         Text("Couldn’t clear history. Check that the local data folder is writable and try again.")
                             .font(.caption).foregroundStyle(.red)
                     }
-                    Text("Clears saved quota readings. Your provider session history is unchanged. Readings older than \(state.settings.retentionDays) days are automatically removed.")
+                    Text("Readings older than \(state.settings.retentionDays) days are automatically removed.")
                         .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
                 } label: {
@@ -474,6 +489,10 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+
+    private func exportHistory() {
+        historyExportFailed = state.exportCSV() == nil
     }
 
     private var feedbackSection: some View {

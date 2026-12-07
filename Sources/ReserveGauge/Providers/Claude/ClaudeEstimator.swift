@@ -1,11 +1,9 @@
 import Foundation
 
-/// Claude quota estimation for when no fresh status-line reading exists.
+/// Claude quota estimation when OAuth and status-line readings are stale.
 ///
-/// The status line (the only source of Claude's real quota %) fires only in the
-/// interactive `claude` terminal. To keep the predictor useful between those
-/// readings, we anchor on the last REAL live reading and extrapolate it forward
-/// using actual transcript token burn, rather than guessing a plan limit:
+/// Begin with the latest usable live quota reading and use transcript token
+/// burn to estimate how much quota has been used since:
 ///
 ///   used_now ≈ last_live_used + (tokens burned since) × (personal % per token)
 ///
@@ -69,8 +67,7 @@ enum ClaudeEstimator {
         // unidentified credential. Untagged/legacy bridge-only use still works.
         guard let key else { return anchor.accountKey == nil }
         guard anchor.accountKey != key else { return true }
-        saveAnchor(Anchor(accountKey: key, scopeStartedAt: since))
-        return true
+        return saveAnchor(Anchor(accountKey: key, scopeStartedAt: since))
     }
 
     static func scopeStart(forVerifiedKey key: String, now: Date) -> Date {
@@ -78,8 +75,15 @@ enum ClaudeEstimator {
         return anchor.accountKey == key ? anchor.scopeStartedAt ?? now : now
     }
 
-    private static func saveAnchor(_ a: Anchor) {
-        if let data = try? encoder.encode(a) { try? data.write(to: anchorURL, options: .atomic) }
+    @discardableResult
+    private static func saveAnchor(_ anchor: Anchor) -> Bool {
+        do {
+            try encoder.encode(anchor).write(to: anchorURL, options: .atomic)
+            return true
+        } catch {
+            AppLogger.shared.warn("Could not save the Claude quota anchor.")
+            return false
+        }
     }
 
     // MARK: - Current settings (written by the bridge every render)
@@ -189,20 +193,40 @@ enum ClaudeEstimator {
 
     // MARK: - Calibrate from a live reading
 
-    /// Update the anchor from a fresh live status-line snapshot.
-    static func calibrate(from live: UsageSnapshot, history: UsageHistory) {
-        // Transcript totals cover all models, so scoped quotas cannot calibrate them.
-        guard live.provider == .claude,
-              live.windowKind == .fiveHour || live.windowKind == .sevenDay,
-              live.limitId == nil || live.limitId == "claude-" + live.windowKind.rawValue,
-              liveSources.contains(live.source),
-              let resetAt = live.resetAt,
-              let mins = live.windowDurationMins, mins > 0,
-              live.usedPercent > 0 else { return }
-        // Calibrate once per new live reading (the 7-day token scan is not free).
-        let existing = loadAnchor()
-        let prior = live.windowKind == .fiveHour ? existing.fiveHour : existing.sevenDay
-        if let prior, prior.capturedAt >= live.timestamp { return }
+    /// Replay fresh aggregate observations in timestamp order. A newly scoped
+    /// account can learn from two readings and a newer reset wins over old quota.
+    static func calibrate(from snapshots: [UsageSnapshot], history: UsageHistory, now: Date) {
+        let fresh = snapshots.filter { live in
+            let age = now.timeIntervalSince(live.timestamp)
+            return live.provider == .claude
+                && (live.windowKind == .fiveHour || live.windowKind == .sevenDay)
+                && (live.limitId == nil || live.limitId == "claude-" + live.windowKind.rawValue)
+                && liveSources.contains(live.source) && age >= 0 && age < staleAfter
+        }.sorted { $0.timestamp < $1.timestamp }
+        guard !fresh.isEmpty else { return }
+
+        var anchor = loadAnchor()
+        var changed = false
+        for live in fresh {
+            let prior = live.windowKind == .fiveHour ? anchor.fiveHour : anchor.sevenDay
+            guard let window = calibratedWindow(from: live, prior: prior, scopeStart: anchor.scopeStartedAt,
+                                                history: history) else { continue }
+            if live.windowKind == .fiveHour {
+                anchor.fiveHour = window
+            } else {
+                anchor.sevenDay = window
+            }
+            changed = true
+        }
+        if changed { saveAnchor(anchor) }
+    }
+
+    private static func calibratedWindow(from live: UsageSnapshot, prior: WindowAnchor?,
+                                         scopeStart: Date?, history: UsageHistory) -> WindowAnchor? {
+        guard let resetAt = live.resetAt, resetAt > live.timestamp,
+              let mins = live.windowDurationMins, mins.isFinite, mins > 0,
+              live.usedPercent.isFinite, live.usedPercent >= 0 else { return nil }
+        if let prior, prior.capturedAt >= live.timestamp { return nil }
         // Reset-aware: if the fresh reading is far below the stored anchor (or its
         // reset jumped to a new window), the quota reset — recalibrate cleanly from
         // the new reading rather than carrying the old % forward.
@@ -212,7 +236,7 @@ enum ClaudeEstimator {
                 "\(Int(prior.usedPercent))% → \(Int(live.usedPercent))%; recalibrating.")
         }
         let windowStart = resetAt.addingTimeInterval(-mins * 60)
-        let scopedStart = max(windowStart, existing.scopeStartedAt ?? windowStart)
+        let scopedStart = max(windowStart, scopeStart ?? windowStart)
         let rate: Double
         if scopedStart > windowStart {
             // A newly selected account may already have used quota elsewhere.
@@ -224,22 +248,11 @@ enum ClaudeEstimator {
             } else { rate = 0 }
         } else {
             let tokens = history.rollingClaudeTokens(since: scopedStart)
-            guard tokens > 0 else { return }
-            rate = live.usedPercent / Double(tokens)
+            rate = tokens > 0 ? live.usedPercent / Double(tokens) : 0
         }
-        let w = WindowAnchor(usedPercent: live.usedPercent,
-                             pctPerToken: rate,
-                             resetAt: resetAt,
-                             windowDurationMins: mins,
-                             capturedAt: live.timestamp,
-                             accountScopeStartedAt: existing.scopeStartedAt)
-        var a = existing
-        switch live.windowKind {
-        case .fiveHour: a.fiveHour = w
-        case .sevenDay: a.sevenDay = w
-        default: return
-        }
-        saveAnchor(a)
+        return WindowAnchor(usedPercent: live.usedPercent, pctPerToken: rate,
+                            resetAt: resetAt, windowDurationMins: mins,
+                            capturedAt: live.timestamp, accountScopeStartedAt: scopeStart)
     }
 
     // MARK: - Estimate
@@ -258,8 +271,8 @@ enum ClaudeEstimator {
     static func estimatedSnapshots(history: UsageHistory, now: Date = Date()) -> [UsageSnapshot] {
         let a = loadAnchor()
         var out: [UsageSnapshot] = []
-        if let w = a.fiveHour, usable(w, rolling: true, now: now) { out.append(estimateFiveHour(w, history: history, now: now)) }
-        if let w = a.sevenDay, usable(w, rolling: false, now: now) { out.append(estimateSevenDay(w, history: history, now: now)) }
+        if let w = a.fiveHour, usable(w, rolling: true, now: now) { out.append(estimateFiveHour(w, accountKey: a.accountKey, history: history, now: now)) }
+        if let w = a.sevenDay, usable(w, rolling: false, now: now) { out.append(estimateSevenDay(w, accountKey: a.accountKey, history: history, now: now)) }
         return out
     }
 
@@ -277,10 +290,12 @@ enum ClaudeEstimator {
     }
 
     /// 5h is a rolling window: recompute % directly from tokens in the last 5h.
-    private static func estimateFiveHour(_ w: WindowAnchor, history: UsageHistory, now: Date) -> UsageSnapshot {
+    private static func estimateFiveHour(_ w: WindowAnchor, accountKey: String?, history: UsageHistory, now: Date) -> UsageSnapshot {
         let windowStart = estimatedFiveHourWindowStart(anchor: w, now: now)
         let used: Double
-        if let scope = w.accountScopeStartedAt, scope > windowStart, now < w.resetAt {
+        if w.pctPerToken == 0 {
+            used = w.usedPercent
+        } else if let scope = w.accountScopeStartedAt, scope > windowStart, now < w.resetAt {
             let burned = history.rollingClaudeTokens(since: max(w.capturedAt, scope))
             used = NumberFormatting.clampPercent(w.usedPercent + Double(burned) * w.pctPerToken)
         } else {
@@ -289,12 +304,12 @@ enum ClaudeEstimator {
         }
         return snapshot(window: .fiveHour, used: used,
                         resetAt: estimatedFiveHourResetAt(anchor: w, now: now),
-                        durationMins: w.windowDurationMins, now: now)
+                        durationMins: w.windowDurationMins, accountKey: accountKey, now: now)
     }
 
     /// Weekly window resets on a schedule: extrapolate from the anchor's % plus
     /// burn since it was captured; if the reset has passed, count the new window.
-    private static func estimateSevenDay(_ w: WindowAnchor, history: UsageHistory, now: Date) -> UsageSnapshot {
+    private static func estimateSevenDay(_ w: WindowAnchor, accountKey: String?, history: UsageHistory, now: Date) -> UsageSnapshot {
         let used: Double
         var resetAt = w.resetAt
         if now < w.resetAt {
@@ -311,11 +326,11 @@ enum ClaudeEstimator {
             used = NumberFormatting.clampPercent(Double(tokens) * w.pctPerToken)
         }
         return snapshot(window: .sevenDay, used: used, resetAt: resetAt,
-                        durationMins: w.windowDurationMins, now: now)
+                        durationMins: w.windowDurationMins, accountKey: accountKey, now: now)
     }
 
     private static func snapshot(window: WindowKind, used: Double, resetAt: Date?,
-                                 durationMins: Double, now: Date) -> UsageSnapshot {
+                                 durationMins: Double, accountKey: String?, now: Date) -> UsageSnapshot {
         UsageSnapshot(
             provider: .claude,
             timestamp: now,
@@ -323,6 +338,7 @@ enum ClaudeEstimator {
             usedPercent: used,
             resetAt: resetAt,
             windowDurationMins: durationMins,
+            accountKey: accountKey,
             limitName: window == .fiveHour ? "fiveHour" : "sevenDay",
             source: "claude.transcript",
             sourceConfidence: .low
