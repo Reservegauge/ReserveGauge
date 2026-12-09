@@ -275,6 +275,13 @@ IReadOnlyList<(ProviderInfo, IReadOnlyList<QuotaWindow>)> two = [(codexInfo, [ca
 Check("auto focus follows the window most at risk", ForecastCard.Pick(two, null)?.Item1.Key == "claude");
 Check("a pinned window is kept", ForecastCard.Pick(two, new ForecastFocus("codex", 10_080))?.Item1.Key == "codex");
 Check("a pinned window that is no longer reported falls back to auto", ForecastCard.Pick(two, new ForecastFocus("codex", 300))?.Item1.Key == "claude");
+// With nothing running out, auto shows the window expected to have least left at reset, not the first listed.
+var tighterWeek = new QuotaWindow(At(0, 41) with { Provider = "claude" }, new ForecastAssessment(PaceStatus.Safe, 84, null));
+Check("auto focus picks the on-track window with least left at reset", ForecastCard.Pick([(codexInfo, [calmWeek]), (claudeInfo, [tighterWeek])], null)?.Item1.Key == "claude");
+// As on the Mac, the window that runs out soonest leads, whatever its status label.
+var laterRunOut = new QuotaWindow(At(0, 60), new ForecastAssessment(PaceStatus.LimitLikely, 160, 30));
+var soonerRunOut = new QuotaWindow(At(0, 50) with { Provider = "claude" }, new ForecastAssessment(PaceStatus.Risky, 120, 3));
+Check("auto focus picks the window that runs out soonest", ForecastCard.Pick([(codexInfo, [laterRunOut]), (claudeInfo, [soonerRunOut])], null)?.Item1.Key == "claude");
 // Halfway through a seven-day window, even pace is 50% used.
 var midWeek = At(0, 0, now.AddDays(3.5));
 Check("over half used at half time is over pace", ForecastCard.Pace(midWeek with { UsedPercent = 70 }, now)?.Verdict == PaceVerdict.Over);

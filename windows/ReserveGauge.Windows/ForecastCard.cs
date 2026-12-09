@@ -27,7 +27,14 @@ internal static class ForecastCard
         {
             return pinned;
         }
-        return all.Count == 0 ? null : all.OrderByDescending(item => item.Window.Forecast.Status).ThenByDescending(item => item.Window.Latest.WindowDurationMins).First();
+        // As on the Mac: a spent window first, then the soonest run-out. With nothing running out, the window
+        // expected to have least left at reset, so the choice follows the data rather than the card order.
+        return all.Count == 0 ? null : all
+            .OrderByDescending(item => item.Window.Forecast.Status == PaceStatus.Limited)
+            .ThenBy(item => Forecast.RunOutAt(item.Window) ?? DateTimeOffset.MaxValue)
+            .ThenByDescending(item => item.Window.Forecast.ProjectedUsed ?? -1)
+            .ThenByDescending(item => item.Window.Latest.WindowDurationMins)
+            .First();
     }
 
     /// <summary>This window's readings only: a reading from before the last reset belongs to another window.</summary>
