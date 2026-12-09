@@ -73,11 +73,16 @@ internal static class UsageCards
 
     internal static Border Daily(IReadOnlyList<ProviderInfo> shown, UsageSummary summary)
     {
+        var settings = AppSettings.Current;
         var panel = new StackPanel();
         var top = new DockPanel();
-        var spend = Theme.Number($"Today {UsageLog.Money(summary.TodayCostGbp)} · 30d {UsageLog.Money(summary.Last30DaysCostGbp)}", 11, Theme.Text, bold: true);
-        DockPanel.SetDock(spend, Dock.Right);
-        top.Children.Add(spend);
+        // As the Mac: spend can be switched off, and the demo leaves out the totals.
+        if (settings.ShowSpendTracking && !settings.DemoMode)
+        {
+            var spend = Theme.Number($"Today {Money(summary.TodayCostGbp)} · 30d {Money(summary.Last30DaysCostGbp)}", 11, Theme.Text, bold: true);
+            DockPanel.SetDock(spend, Dock.Right);
+            top.Children.Add(spend);
+        }
         top.Children.Add(Theme.Label("Daily usage", 13, Theme.Text, bold: true));
         panel.Children.Add(top);
         foreach (var provider in shown)
@@ -94,7 +99,9 @@ internal static class UsageCards
             line.Children.Add(text);
             panel.Children.Add(line);
         }
-        var note = Theme.Label("This PC's local logs only. Spend is estimated metered cost; on a flat plan it's the equivalent value you're getting.", 9, Theme.Tertiary);
+        var note = Theme.Label(settings.ShowSpendTracking
+            ? "This PC's local logs only. Spend is estimated metered cost; on a flat plan it's the equivalent value you're getting."
+            : "This PC's local logs only.", 9, Theme.Tertiary);
         note.TextWrapping = TextWrapping.Wrap;
         note.Margin = new Thickness(0, 12, 0, 0);
         panel.Children.Add(note);
@@ -105,7 +112,9 @@ internal static class UsageCards
     {
         var panel = new StackPanel { Margin = new Thickness(0, 12, 0, 0) };
         var top = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
-        var average = Theme.Number($"avg {UsageLog.Tokens(usage.AverageDailyTokens)}/day · approx {UsageLog.Money(usage.WeekCostGbp)}/wk", 10, Theme.Secondary);
+        var average = Theme.Number(AppSettings.Current.ShowSpendTracking
+            ? $"avg {UsageLog.Tokens(usage.AverageDailyTokens)}/day · approx {Money(usage.WeekCostGbp)}/wk"
+            : $"avg {UsageLog.Tokens(usage.AverageDailyTokens)}/day", 10, Theme.Secondary);
         DockPanel.SetDock(average, Dock.Right);
         top.Children.Add(average);
         top.Children.Add(Theme.Label(provider.DashboardName, 11, Theme.Secondary, bold: true));
@@ -139,6 +148,8 @@ internal static class UsageCards
         panel.Children.Add(bars);
         return panel;
     }
+
+    private static string Money(double gbp) => UsageLog.Money(gbp, AppSettings.Current.SpendInGbp);
 
     private static FrameworkElement NoHistory(ProviderInfo provider)
     {

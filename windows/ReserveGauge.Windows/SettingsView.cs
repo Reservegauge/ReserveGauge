@@ -8,9 +8,11 @@ namespace ReserveGauge.Windows;
 internal static class SettingsView
 {
     /// <param name="changed">Called after any change; true when a provider has just been switched on.</param>
-    internal static void Build(StackPanel into, IReadOnlyList<Snapshot> snapshots, Action<bool> changed)
+    internal static void Build(StackPanel into, IReadOnlyList<Snapshot> snapshots, DashboardWindow owner, Action<bool> changed)
     {
         var settings = AppSettings.Current;
+        // Connection is about this PC's own readings, which demo mode leaves alone.
+        var stored = owner.ReadStoredSnapshots();
 
         var providers = Section("PROVIDERS");
         foreach (var provider in ProviderInfo.All)
@@ -22,7 +24,7 @@ internal static class SettingsView
         providers.Children.Add(Gap(Theme.Label("How to connect", 11, Theme.Tertiary, bold: true), 0, 6));
         foreach (var provider in ProviderInfo.All)
         {
-            var connected = snapshots.Any(s => s.Provider == provider.Key && DateTimeOffset.UtcNow - s.Timestamp < TimeSpan.FromHours(1));
+            var connected = stored.Any(s => s.Provider == provider.Key && DateTimeOffset.UtcNow - s.Timestamp < TimeSpan.FromHours(1));
             var row = new DockPanel { Margin = new Thickness(0, 0, 0, 7) };
             var mark = Theme.Label(connected ? "●" : "○", 11, connected ? Theme.Safe : Theme.Tertiary);
             mark.Width = 20; mark.VerticalAlignment = VerticalAlignment.Top; mark.Margin = new Thickness(2, 1, 0, 0);
@@ -63,6 +65,8 @@ internal static class SettingsView
         display.Children.Add(windows);
         display.Children.Add(Gap(Theme.Label("Providers without the chosen window show the one they have.", 11, Theme.Tertiary), 5, 10));
         display.Children.Add(Theme.Check("Show quota remaining", "Show quota remaining", settings.ShowRemaining, on => { settings.ShowRemaining = on; changed(false); }));
+        display.Children.Add(Theme.Check("Show activity on the taskbar", "Show activity on the taskbar", settings.TaskbarActivity, on => { settings.TaskbarActivity = on; changed(false); }));
+        display.Children.Add(Note("Colour rises through the provider marks on the taskbar while their agents work. Off keeps the marks still."));
         display.Children.Add(Gap(Theme.Label("Dashboard sections", 12, Theme.Secondary, bold: true), 14, 4));
         foreach (var (key, label) in AppSettings.Sections)
         {
@@ -76,6 +80,10 @@ internal static class SettingsView
         into.Children.Add(Theme.CardOf(display));
 
         var general = Section("GENERAL");
+        general.Children.Add(Theme.Check("Show spend in £ (GBP)", "Show spend in pounds", settings.SpendInGbp, on => { settings.SpendInGbp = on; changed(false); }));
+        general.Children.Add(Note("Estimated spend uses approximate token prices; off shows $ (USD)."));
+        general.Children.Add(Theme.Check("Show spend tracking", "Show spend tracking", settings.ShowSpendTracking, on => { settings.ShowSpendTracking = on; changed(false); }));
+        general.Children.Add(Note("Today, 30-day and weekly spend estimates in Daily usage. Off hides all of them."));
         general.Children.Add(Theme.Check("Start with Windows", "Start with Windows", Startup.IsEnabled, on =>
         {
             try { Startup.Set(on); }
@@ -96,10 +104,120 @@ internal static class SettingsView
         general.Children.Add(Rule());
         general.Children.Add(UpdateRow());
         into.Children.Add(Theme.CardOf(general));
+
+        into.Children.Add(Theme.CardOf(AlertsSection(settings, changed)));
+        into.Children.Add(Theme.CardOf(DataSection(settings, owner, changed)));
+        into.Children.Add(Theme.CardOf(FeedbackSection(owner)));
     }
+
+    /// <summary>The Mac's Notifications section. Thresholds are the Mac's defaults, fixed here.</summary>
+    private static StackPanel AlertsSection(AppSettings settings, Action<bool> changed)
+    {
+        var alerts = Section("ALERTS");
+        alerts.Children.Add(Theme.Check("Enable alerts", "Enable alerts", settings.AlertsEnabled, on => { settings.AlertsEnabled = on; changed(false); }));
+        if (!settings.AlertsEnabled)
+        {
+            alerts.Children.Add(Note("Windows notifications for usage warnings and resets."));
+            return alerts;
+        }
+        alerts.Children.Add(Note("Alerts arrive as Windows notifications from the tray icon. If none appear, check Notifications in Windows Settings."));
+        alerts.Children.Add(Theme.Check("Notify when a limit resets", "Notify when a limit resets", settings.AlertOnReset, on => { settings.AlertOnReset = on; changed(false); }));
+        alerts.Children.Add(Note("Reminds you when a quota window's expected reset is due. Open ReserveGauge to confirm the new figures."));
+        alerts.Children.Add(Theme.Check("Usage & pace warnings", "Usage and pace warnings", settings.AlertUsageWarnings, on => { settings.AlertUsageWarnings = on; changed(false); }));
+        alerts.Children.Add(Note($"When 5h usage passes {Alerts.SessionUsageAbove:0}% or its forecast passes {Alerts.SessionForecastAbove:0}%, the limit is under an hour away, or a weekly or monthly quota is projected to run out or runs {Alerts.LongPaceAbovePoints:0} points ahead of an even pace. Each warning comes once per window."));
+        var row = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal };
+        DockPanel.SetDock(buttons, Dock.Right);
+        row.Children.Add(buttons);
+        if (settings.AlertsSnoozed(DateTimeOffset.UtcNow) && settings.AlertsSnoozedUntil is { } until)
+        {
+            buttons.Children.Add(Theme.TextButton("Resume", () => { settings.AlertsSnoozedUntil = null; changed(false); }));
+            row.Children.Add(Theme.Label($"Snoozed until {DashboardWindow.Clock(until)}", 11.5, Theme.Watch));
+        }
+        else
+        {
+            void Snooze(DateTimeOffset end) { settings.AlertsSnoozedUntil = end; changed(false); }
+            buttons.Children.Add(Theme.TextButton("For 1 hour", () => Snooze(DateTimeOffset.Now.AddHours(1))));
+            buttons.Children.Add(Theme.TextButton("For 3 hours", () => Snooze(DateTimeOffset.Now.AddHours(3))));
+            // The Mac's "Until tomorrow": 09:00 the next day.
+            buttons.Children.Add(Theme.TextButton("Until tomorrow", () => Snooze(new DateTimeOffset(DateTime.Today.AddDays(1).AddHours(9)))));
+            row.Children.Add(Theme.Label("Snooze alerts", 11.5, Theme.Secondary));
+        }
+        alerts.Children.Add(row);
+        alerts.Children.Add(Gap(Note("Alerts are silenced in demo mode."), 8, 0));
+        return alerts;
+    }
+
+    /// <summary>The Mac's Data section: demo mode, and the history tools demo mode never offers.</summary>
+    private static StackPanel DataSection(AppSettings settings, DashboardWindow owner, Action<bool> changed)
+    {
+        var data = Section("DATA");
+        // Turning demo off fetches fresh readings straight away.
+        data.Children.Add(Theme.Check("Demo mode", "Demo mode", settings.DemoMode, on => { settings.DemoMode = on; confirmingReset = false; changed(!on); }));
+        data.Children.Add(Note("Shows sample data so you can explore the app without your own usage."));
+        if (settings.DemoMode)
+        {
+            data.Children.Add(Note("Export and reset are off in demo mode, so your own history is never touched."));
+            return data;
+        }
+        data.Children.Add(Rule());
+        var tools = new WrapPanel();
+        tools.Children.Add(Theme.TextButton("Export CSV", () => { Export(owner); changed(false); }));
+        tools.Children.Add(Theme.TextButton("Reset history", () => { confirmingReset = true; resetFailed = false; changed(false); }));
+        ((FrameworkElement)tools.Children[0]).Margin = new Thickness(0);
+        data.Children.Add(tools);
+        if (exportFailed) { data.Children.Add(Gap(Theme.Label("Couldn't export a CSV. Check that the folder you chose is writable and try again.", 11, Theme.Risky), 6, 0)); }
+        if (confirmingReset)
+        {
+            var confirm = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
+            confirm.Children.Add(Theme.Label("Reset history?", 12, Theme.Text, bold: true));
+            confirm.Children.Add(Gap(Theme.Label("This clears saved quota readings and forecast history on this PC. Your provider session history stays in place.", 11, Theme.Secondary), 3, 8));
+            var choices = new WrapPanel();
+            choices.Children.Add(Theme.TextButton("Export CSV", () => { Export(owner); changed(false); }));
+            choices.Children.Add(Theme.TextButton("Reset history", () => { resetFailed = !owner.ResetHistory(); confirmingReset = false; changed(false); }));
+            choices.Children.Add(Theme.TextButton("Cancel", () => { confirmingReset = false; changed(false); }));
+            ((FrameworkElement)choices.Children[0]).Margin = new Thickness(0);
+            confirm.Children.Add(choices);
+            data.Children.Add(confirm);
+        }
+        if (resetFailed) { data.Children.Add(Gap(Theme.Label("Couldn't clear history. Check that the local data folder is writable and try again.", 11, Theme.Risky), 6, 0)); }
+        data.Children.Add(Gap(Note("Readings older than 14 days are removed automatically as the history grows."), 8, 0));
+        return data;
+    }
+
+    private static void Export(DashboardWindow owner)
+    {
+        var dialog = new Microsoft.Win32.SaveFileDialog { FileName = "reservegauge-export.csv", DefaultExt = ".csv", Filter = "CSV file (*.csv)|*.csv" };
+        if (dialog.ShowDialog(owner) != true) { return; }
+        exportFailed = !owner.ExportHistory(dialog.FileName);
+        // As the Mac reveals the export in Finder.
+        if (!exportFailed) { System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{dialog.FileName}\"")?.Dispose(); }
+    }
+
+    private static StackPanel FeedbackSection(DashboardWindow owner)
+    {
+        var feedback = Section("FEEDBACK");
+        var buttons = new WrapPanel();
+        buttons.Children.Add(Theme.TextButton("Report a bug or suggestion", () =>
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(HistoryTools.IssuesPage) { UseShellExecute = true })?.Dispose()));
+        var copied = Theme.Label("", 11, Theme.Tertiary);
+        buttons.Children.Add(Theme.TextButton("Copy redacted diagnostics", () =>
+        {
+            try { System.Windows.Clipboard.SetText(owner.Diagnostics()); copied.Text = "Copied. Tokens, emails, account ids and your user name are left out."; }
+            catch (System.Runtime.InteropServices.COMException) { copied.Text = "The clipboard is busy. Try again."; }
+        }));
+        ((FrameworkElement)buttons.Children[0]).Margin = new Thickness(0);
+        feedback.Children.Add(buttons);
+        feedback.Children.Add(Gap(Note("Reports open a new GitHub issue in your browser. Paste the diagnostics there if they help."), 6, 0));
+        feedback.Children.Add(copied);
+        return feedback;
+    }
+
+    private static TextBlock Note(string text) => Gap(Theme.Label(text, 11, Theme.Tertiary), 3, 8);
 
     // Kept across rebuilds, which happen on every refresh while Settings is open.
     private static string? hookProblem;
+    private static bool confirmingReset, resetFailed, exportFailed;
     private static Updates.Result? updateResult;
     private static bool checkingForUpdate;
     private static Action? showUpdate;

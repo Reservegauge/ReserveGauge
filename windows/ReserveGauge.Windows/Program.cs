@@ -14,7 +14,7 @@ public static class Program
         if (Environment.GetCommandLineArgs().Contains("--forecast-backtest", StringComparer.OrdinalIgnoreCase))
         {
             AttachConsole(-1);
-            var history = SnapshotReader.Read(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ReserveGauge", "snapshots.ndjson"));
+            var history = SnapshotReader.Read(AppData.File("snapshots.ndjson"));
             Console.Out.Write(Environment.NewLine + ForecastBacktest.Describe(ForecastBacktest.Evaluate(history, DateTimeOffset.UtcNow)));
             return;
         }
@@ -42,6 +42,9 @@ public static class Program
         strip.Clicked += (_, _) => { if (dashboard.IsVisible) { dashboard.Hide(); } else { Show(dashboard); } };
         strip.ContextMenu = CreateStripMenu(application, dashboard);
         dashboard.TrayTextChanged += (_, text) => { tray.Text = text; strip.Update(dashboard.ReadSnapshots()); };
+        // Windows shows a tray balloon as a notification.
+        dashboard.AlertRaised += (_, alert) => tray.ShowBalloonTip(10_000, alert.Title, alert.Body, Forms.ToolTipIcon.None);
+        tray.BalloonTipClicked += (_, _) => Show(dashboard);
         strip.Update(dashboard.ReadSnapshots());
         strip.Show();
         using var refreshTimer = new Forms.Timer { Interval = 60_000 };

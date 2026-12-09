@@ -1,5 +1,6 @@
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.Win32;
 
 namespace ReserveGauge.Windows;
@@ -55,7 +56,31 @@ internal sealed class AppSettings
 
     internal bool Shows(string section) => !HiddenSections.Contains(section);
 
-    private static readonly string FilePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ReserveGauge", "settings.json");
+    /// <summary>As the Mac's demoMode: generated example data everywhere, no polling, nothing written to history.</summary>
+    public bool DemoMode { get; set; }
+    /// <summary>The Mac's notificationsEnabled: the master switch for every alert. Off by default, as on the Mac.</summary>
+    public bool AlertsEnabled { get; set; }
+    /// <summary>The Mac's notifyUsageWarnings: usage, pace and run-out warnings.</summary>
+    public bool AlertUsageWarnings { get; set; } = true;
+    /// <summary>The Mac's notifyOnReset: a reminder when a quota window's reset is due.</summary>
+    public bool AlertOnReset { get; set; } = true;
+    /// <summary>The Mac's notificationsSnoozedUntil: alerts are silent until then. Null means not snoozed.</summary>
+    public DateTimeOffset? AlertsSnoozedUntil { get; set; }
+    /// <summary>The Mac's "Show activity in the menu bar": taskbar marks light up and move while agents work.
+    /// On by default, as Windows has always shown it.</summary>
+    public bool TaskbarActivity { get; set; } = true;
+    /// <summary>The Mac's showSpendTracking: estimated spend in Daily usage.</summary>
+    public bool ShowSpendTracking { get; set; } = true;
+    /// <summary>The Mac's currencyGBP: spend in pounds; off shows US dollars.</summary>
+    public bool SpendInGbp { get; set; } = true;
+
+    /// <summary>Keys this version does not know, such as ones a newer version wrote, kept so a save never drops them.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? OtherKeys { get; set; }
+
+    internal bool AlertsSnoozed(DateTimeOffset now) => AlertsSnoozedUntil is { } until && now < until;
+
+    private static string FilePath => AppData.File("settings.json");
     internal static AppSettings Current { get; } = Load(FilePath);
     internal static bool Exists => File.Exists(FilePath);
 
@@ -94,6 +119,13 @@ internal sealed class AppSettings
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return false; }
     }
+}
+
+/// <summary>The app's own folder under %LOCALAPPDATA%. The tests point it at a temporary folder before anything reads it.</summary>
+internal static class AppData
+{
+    internal static string Folder { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ReserveGauge");
+    internal static string File(string name) => Path.Combine(Folder, name);
 }
 
 /// <summary>The per-user Run entry is the record of "Start with Windows".</summary>

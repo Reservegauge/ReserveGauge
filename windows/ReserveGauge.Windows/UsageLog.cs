@@ -47,7 +47,7 @@ internal sealed class UsageLog
     {
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var codex = Environment.GetEnvironmentVariable("CODEX_HOME") is { Length: > 0 } custom ? custom : Path.Combine(home, ".codex");
-        var cache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ReserveGauge", "usage-cache.bin");
+        var cache = AppData.File("usage-cache.bin");
         return new UsageLog(Path.Combine(home, ".claude", "projects"), codex, cachePath: cache);
     }
 
@@ -383,10 +383,15 @@ internal sealed class UsageLog
         return n.ToString(CultureInfo.InvariantCulture);
     }
 
-    /// <summary>Pounds already converted: whole and grouped from £100, pence below.</summary>
-    internal static string Money(double gbp) => "£" + (gbp >= 100
-        ? Math.Round(gbp, MidpointRounding.ToEven).ToString("#,0", CultureInfo.InvariantCulture)
-        : gbp.ToString("0.00", CultureInfo.InvariantCulture));
+    /// <summary>Pounds already converted, or with <paramref name="pounds"/> off the US dollars they came from, as the Mac's
+    /// money(gbp:): whole and grouped from 100, two decimals below.</summary>
+    internal static string Money(double gbp, bool pounds = true)
+    {
+        var value = pounds ? gbp : gbp / GbpPerUsd;
+        return (pounds ? "£" : "$") + (value >= 100
+            ? Math.Round(value, MidpointRounding.ToEven).ToString("#,0", CultureInfo.InvariantCulture)
+            : value.ToString("0.00", CultureInfo.InvariantCulture));
+    }
 
     /// <summary>Week-over-week change in whole percent, or null ("new") when last week is too thin to be a baseline:
     /// a near-empty prior week would read as a meaningless +14000%.</summary>

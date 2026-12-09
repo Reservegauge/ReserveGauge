@@ -210,7 +210,9 @@ internal static class AgentActivity
 
     internal static bool Watches(string provider) => provider is "claude" or "codex" or "gemini";
 
-    internal static Reading For(string provider) => current.TryGetValue(provider, out var reading) ? reading : Idle;
+    /// <summary>In demo mode, the demo's agents, so the strip and the Agents card both show them.</summary>
+    internal static Reading For(string provider) => AppSettings.Current.DemoMode ? Demo.Agent(provider)
+        : current.TryGetValue(provider, out var reading) ? reading : Idle;
 
     /// <summary>Begins watching on the calling (UI) thread. Called once at startup.</summary>
     internal static void Start()
@@ -395,7 +397,7 @@ internal static class AgentActivity
         }
         foreach (var (key, count) in counts)
         {
-            var before = For(key);
+            var before = current.GetValueOrDefault(key, Idle);
             var after = new Reading(AgentScan.Next(before.State, count), count);
             working |= after.State == AgentState.Working;
             if (after == before) { continue; }

@@ -14,7 +14,8 @@ public sealed class DashboardWindow : Window
     private readonly StackPanel body = new() { Margin = new Thickness(14, 14, 14, 2) };
     private readonly ScrollViewer scroll;
     private readonly TextBlock status = Theme.Label("Waiting for first reading", 11, Theme.Tertiary);
-    private readonly string snapshotsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ReserveGauge", "snapshots.ndjson");
+    private readonly string snapshotsPath = AppData.File("snapshots.ndjson");
+    private readonly Alerts alerts = Alerts.Default();
     private readonly Dictionary<string, string> notes = new();
     private readonly Dictionary<string, DateTimeOffset> lastRead = new();
     private bool showingSettings, refreshing;
@@ -38,6 +39,8 @@ public sealed class DashboardWindow : Window
     private DateTimeOffset usageReadAt = DateTimeOffset.MinValue;
 
     public event EventHandler<string>? TrayTextChanged;
+    /// <summary>A notification to show: one alert, or several combined.</summary>
+    internal event EventHandler<Alert>? AlertRaised;
     public event EventHandler? RequestExit;
 
     public DashboardWindow()
@@ -88,6 +91,8 @@ public sealed class DashboardWindow : Window
     public async Task RefreshAsync(bool force = false)
     {
         if (refreshing) { return; }
+        // Demo mode polls nothing and writes nothing: its readings are generated on each read.
+        if (AppSettings.Current.DemoMode) { CheckAlerts(); if (showingSettings || !IsVisible) { Publish(); } else { Render(); } return; }
         refreshing = true;
         status.Text = "Refreshing…";
         try
@@ -104,6 +109,7 @@ public sealed class DashboardWindow : Window
             status.Text = $"Updated {DateTime.Now:HH:mm}";
         }
         finally { refreshing = false; }
+        CheckAlerts();
         // Rebuilding the settings page mid-use would move focus, so only the strip updates there.
         // Closed, only the strip and tray need the new readings: rebuilding the page would also rescan this PC's
         // usage logs every minute. Opening it rebuilds it.
@@ -133,10 +139,19 @@ public sealed class DashboardWindow : Window
         }
     }
 
+    /// <summary>Runs every refresh, about once a minute, which is also how soon a reset reminder goes after its reset.</summary>
+    private void CheckAlerts()
+    {
+        if (Alerts.Combine(alerts.Evaluate(AppSettings.Current, ReadSnapshots(), DateTimeOffset.UtcNow)) is { } alert) { AlertRaised?.Invoke(this, alert); }
+    }
+
     private IReadOnlyList<Snapshot> cachedSnapshots = [];
 
+    /// <summary>The readings everything shows: the demo's in demo mode, otherwise the saved history.</summary>
+    internal IReadOnlyList<Snapshot> ReadSnapshots() => AppSettings.Current.DemoMode ? Demo.Snapshots(DateTimeOffset.UtcNow) : ReadStoredSnapshots();
+
     /// <summary>The quota history, reread only when the file has changed: the strip, tray and page all ask for it.</summary>
-    internal IReadOnlyList<Snapshot> ReadSnapshots()
+    internal IReadOnlyList<Snapshot> ReadStoredSnapshots()
     {
         var file = new FileInfo(snapshotsPath);
         var stamp = file.Exists ? (file.Length, file.LastWriteTimeUtc) : (0L, DateTime.MinValue);
@@ -149,11 +164,26 @@ public sealed class DashboardWindow : Window
 
     private (long Length, DateTime Written) snapshotsStamp;
 
-    public string CurrentTrayText() => Forecast.TrayText(ReadSnapshots());
+    public string CurrentTrayText() => AppSettings.Current.DemoMode ? Trim("Demo · " + Forecast.TrayText(ReadSnapshots())) : Forecast.TrayText(ReadSnapshots());
+
+    /// <summary>The tray tooltip holds 63 characters.</summary>
+    private static string Trim(string text) => text.Length <= 63 ? text : text[..63];
 
     private void Publish() => TrayTextChanged?.Invoke(this, CurrentTrayText());
 
     internal void OpenSettings() => ShowSettings(true);
+
+    /// <summary>For the settings page's history tools. None of them run in demo mode.</summary>
+    internal bool ExportHistory(string destination) => !AppSettings.Current.DemoMode && HistoryTools.ExportCsv(ReadStoredSnapshots(), destination);
+
+    internal bool ResetHistory()
+    {
+        if (AppSettings.Current.DemoMode || !HistoryTools.ResetHistory(snapshotsPath)) { return false; }
+        _ = RefreshAsync(force: true);
+        return true;
+    }
+
+    internal string Diagnostics() => HistoryTools.Diagnostics(AppSettings.Current, ReadSnapshots(), notes, DateTimeOffset.UtcNow);
 
     private void ShowSettings(bool show)
     {
@@ -165,11 +195,12 @@ public sealed class DashboardWindow : Window
     private void Render()
     {
         header.Content = BuildHeader();
+        if (AppSettings.Current.DemoMode) { status.Text = "Demo data"; }
         body.Children.Clear();
         var snapshots = ReadSnapshots();
         if (showingSettings)
         {
-            SettingsView.Build(body, snapshots, SettingsChanged);
+            SettingsView.Build(body, snapshots, this, SettingsChanged);
         }
         else
         {
@@ -185,7 +216,7 @@ public sealed class DashboardWindow : Window
                 // What-ifs follow the window the forecast card shows, as on the Mac.
                 if (settings.Shows("scenarios") && ForecastCard.Pick(cards, focus) is { } pick && Scenarios.Card(pick.Provider.Key, pick.Window) is { } whatIfs) { body.Children.Add(whatIfs); }
                 if (settings.Shows("recommendations") && Sections.RecommendationCard(cards) is { } advice) { body.Children.Add(advice); }
-                if (settings.Shows("extraUsage") && shown.Any(p => p.Key == "claude") && Sections.OverageCard(ProviderFetcher.ClaudeOverage) is { } overage) { body.Children.Add(overage); }
+                if (settings.Shows("extraUsage") && !settings.DemoMode && shown.Any(p => p.Key == "claude") && Sections.OverageCard(ProviderFetcher.ClaudeOverage) is { } overage) { body.Children.Add(overage); }
             }
             AddUsageCards(shown, settings);
             if (shown.Count == 0) { body.Children.Add(Theme.CardOf(Theme.Label("No providers on the dashboard. Open settings to add one.", 12, Theme.Secondary))); }
@@ -200,7 +231,8 @@ public sealed class DashboardWindow : Window
         var wantsTrends = settings.Shows("trends");
         var wantsDaily = settings.Shows("dailyUsage");
         if (!(wantsTrends || wantsDaily) || !shown.Any(p => p.Key is "claude" or "codex")) { return; }
-        if (usage is { } summary)
+        // The demo's week of usage; this PC's logs and the usage cache are left alone.
+        if ((settings.DemoMode ? Demo.Usage(DateTimeOffset.Now) : usage) is { } summary)
         {
             if (wantsTrends) { body.Children.Add(UsageCards.Trends(shown, summary)); }
             if (wantsDaily) { body.Children.Add(UsageCards.Daily(shown, summary)); }
@@ -209,7 +241,7 @@ public sealed class DashboardWindow : Window
         {
             body.Children.Add(Theme.CardOf(Theme.Label("Reading this PC's usage logs…", 11, Theme.Tertiary)));
         }
-        if (usageReading || DateTimeOffset.UtcNow - usageReadAt < TimeSpan.FromMinutes(1)) { return; }
+        if (settings.DemoMode || usageReading || DateTimeOffset.UtcNow - usageReadAt < TimeSpan.FromMinutes(1)) { return; }
         usageReading = true;
         // Render can run in the constructor, before WPF installs its synchronisation context, so land via the Dispatcher.
         _ = Task.Run(() => UsageLog.Value.Read(DateTimeOffset.Now)).ContinueWith(task => Dispatcher.InvokeAsync(() =>
@@ -262,6 +294,11 @@ public sealed class DashboardWindow : Window
             // Room below the baseline, or the layout trims the descender at 150% scaling.
             name.Padding = new Thickness(0, 0, 0, 2);
             title.Children.Add(name);
+            if (AppSettings.Current.DemoMode)
+            {
+                var demo = new Border { Background = Theme.Fade(Theme.Accent, 0.18), CornerRadius = new CornerRadius(6), Padding = new Thickness(7, 2, 7, 2), Margin = new Thickness(9, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, Child = Theme.Label("Demo", 11, Theme.Accent, bold: true), ToolTip = "Example data. Turn off demo mode in Settings to see your own." };
+                title.Children.Add(demo);
+            }
             actions.Children.Add(Theme.IconButton("", "Refresh", () => _ = RefreshAsync(force: true)));
             actions.Children.Add(Theme.IconButton("", "Settings", () => ShowSettings(true)));
         }
@@ -302,7 +339,8 @@ public sealed class DashboardWindow : Window
             var age = DateTimeOffset.UtcNow - newest;
             var live = age < TimeSpan.FromMinutes(provider.Key == "grok" ? 40 : 12);
             // As the Mac's reading label: green "live" or "as of 2h 5m ago", then the source, under the name past the mark.
-            var fresh = Theme.Label($"{(live ? "live" : $"as of {Forecast.Span(age)} ago")} · {provider.Source}", 9.5, live ? Theme.Safe : Theme.Tertiary);
+            var fresh = AppSettings.Current.DemoMode ? Theme.Label("demo", 9.5, Theme.Tertiary)
+                : Theme.Label($"{(live ? "live" : $"as of {Forecast.Span(age)} ago")} · {provider.Source}", 9.5, live ? Theme.Safe : Theme.Tertiary);
             fresh.Margin = new Thickness(Logos.Size + 7, 1, 0, 0);
             name.Children.Add(fresh);
         }

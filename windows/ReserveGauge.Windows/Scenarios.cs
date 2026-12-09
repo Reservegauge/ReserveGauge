@@ -118,7 +118,8 @@ internal static class Scenarios
     /// <summary>The Mac's what-if grid: a header naming the window and where the current pace lands, then two tiles a row.</summary>
     internal static FrameworkElement? Card(string provider, QuotaWindow window)
     {
-        var (effort, fast) = CurrentSettings(provider);
+        // Demo mode uses the demo's medium effort rather than reading this PC's transcripts.
+        var (effort, fast) = AppSettings.Current.DemoMode ? ("medium", false) : CurrentSettings(provider);
         var scenarios = For(provider, window, effort, fast, DateTimeOffset.UtcNow);
         if (scenarios.Count == 0) { return null; }
         var settings = AppSettings.Current;

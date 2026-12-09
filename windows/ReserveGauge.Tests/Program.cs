@@ -7,6 +7,10 @@ using System.Text.Json;
 var failures = 0;
 void Check(string name, bool passed) { Console.WriteLine($"{(passed ? "pass" : "FAIL")}  {name}"); if (!passed) { failures++; } }
 
+// Before anything reads settings or history: the suite never reads or writes the real %LOCALAPPDATA%\ReserveGauge.
+var appData = Directory.CreateTempSubdirectory("rg-appdata-").FullName;
+AppData.Folder = appData;
+
 var now = new DateTimeOffset(2026, 12, 2, 12, 0, 0, TimeSpan.Zero);
 var reset = now.AddDays(5);
 Snapshot At(double minutesAgo, double used, DateTimeOffset? resets = null, double window = 10_080) =>
@@ -517,5 +521,116 @@ try
 }
 finally { Directory.Delete(transcriptFolder, recursive: true); }
 
+// Settings written by an older version, and by a newer one with keys this version does not know.
+var oldSettings = Path.Combine(appData, "old-settings.json");
+File.WriteAllText(oldSettings, """{"ShowRemaining":false,"Providers":{"grok":{"Enabled":false,"OnDashboard":true,"OnStrip":true}},"FutureChoice":{"kept":1}}""");
+var upgraded = AppSettings.Load(oldSettings);
+Check("an older settings file loads with the Mac's defaults for the new choices and keeps its own",
+    upgraded is { ShowRemaining: false, DemoMode: false, AlertsEnabled: false, AlertUsageWarnings: true, AlertOnReset: true, AlertsSnoozedUntil: null, TaskbarActivity: true, ShowSpendTracking: true, SpendInGbp: true }
+    && !upgraded.For("grok").Enabled);
+Check("a save keeps settings keys this version does not know", upgraded.Save(oldSettings) && File.ReadAllText(oldSettings).Contains("\"FutureChoice\"", StringComparison.Ordinal));
+
+// Alerts: the Mac's thresholds, sent once per window and reset, with what was sent kept across a restart.
+var alerting = new AppSettings { AlertsEnabled = true };
+Snapshot Session(DateTimeOffset at, double used, DateTimeOffset resets) => new("codex", at, resets, used, 100 - used, 300);
+string AlertsFile() => Path.Combine(appData, $"alerts-{Guid.NewGuid():N}.json");
+var busyPath = AlertsFile();
+var highUse = Session(now, 75, now.AddHours(2));
+var first = new Alerts(busyPath).Evaluate(alerting, [highUse], now);
+Check("5h usage above 70% warns, worded as the Mac", first.Count == 1 && first[0].Title == "Codex 5h usage high" && first[0].Body == "5h usage is above 70% (now 75%).");
+Check("the same warning is not sent again after a restart",
+    new Alerts(busyPath).Evaluate(alerting, [highUse with { Timestamp = now.AddMinutes(1), UsedPercent = 76 }], now.AddMinutes(1)).Count == 0);
+Check("the same warning comes again for the next window",
+    new Alerts(busyPath).Evaluate(alerting, [Session(now.AddHours(3), 75, now.AddHours(7))], now.AddHours(3)).Count == 1);
+Check("alerts switched off send nothing", new Alerts(AlertsFile()).Evaluate(new AppSettings(), [highUse], now).Count == 0);
+Check("demo mode sends no alerts", new Alerts(AlertsFile()).Evaluate(new AppSettings { AlertsEnabled = true, DemoMode = true }, [highUse], now).Count == 0);
+var snoozePath = AlertsFile();
+var snoozed = new AppSettings { AlertsEnabled = true, AlertsSnoozedUntil = now.AddHours(1) };
+Check("a snoozed alert waits", new Alerts(snoozePath).Evaluate(snoozed, [highUse], now).Count == 0);
+Check("the snooze ends at its time, and survives a settings reload",
+    snoozed.Save(Path.Combine(appData, "snoozed.json")) && AppSettings.Load(Path.Combine(appData, "snoozed.json")) is var reloaded
+    && new Alerts(snoozePath).Evaluate(reloaded, [highUse with { Timestamp = now.AddMinutes(61) }], now.AddMinutes(61)).Count == 1);
+var resetsOnly = new AppSettings { AlertsEnabled = true, AlertUsageWarnings = false };
+var quiet = Session(now, 10, now.AddMinutes(30));
+var duePath = AlertsFile();
+Check("a reset reminder waits for the reset", new Alerts(duePath).Evaluate(resetsOnly, [quiet], now).Count == 0);
+var due = new Alerts(duePath).Evaluate(resetsOnly, [quiet], now.AddMinutes(31));
+Check("a reset reminder goes when the reset is due, worded as the Mac",
+    due.Count == 1 && due[0].Title == "Codex expected reset is due" && due[0].Body == "Open ReserveGauge to refresh your 5-hour usage.");
+Check("a reset reminder goes once, even after a restart", new Alerts(duePath).Evaluate(resetsOnly, [quiet], now.AddMinutes(32)).Count == 0);
+var nextPath = AlertsFile();
+new Alerts(nextPath).Evaluate(resetsOnly, [quiet], now);
+Check("a reading of the next window, taken after the reset, does not cancel the reminder",
+    new Alerts(nextPath).Evaluate(resetsOnly, [quiet, Session(now.AddMinutes(31), 0, now.AddMinutes(331))], now.AddMinutes(31)).Count == 1);
+var movedPath = AlertsFile();
+new Alerts(movedPath).Evaluate(resetsOnly, [quiet], now);
+var resetEarly = Session(now.AddMinutes(20), 1, now.AddHours(5));
+Check("a window that reset before its reminder was due withdraws the stale reminder", new Alerts(movedPath).Evaluate(resetsOnly, [quiet, resetEarly], now.AddMinutes(31)).Count == 0);
+var missedPath = AlertsFile();
+new Alerts(missedPath).Evaluate(resetsOnly, [quiet], now);
+Check("a reminder missed while the app was closed is not sent late", new Alerts(missedPath).Evaluate(resetsOnly, [quiet], now.AddHours(2)).Count == 0);
+
+// CSV export, in the shape the Mac's export uses, whatever the PC's number format.
+var exportPath = Path.Combine(appData, "export.csv");
+var culture = System.Globalization.CultureInfo.CurrentCulture;
+System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo("de-DE");
+var exported = HistoryTools.ExportCsv([Session(now, 40.5, now.AddHours(2)), Session(now.AddHours(-1), 30, now.AddHours(2)) with { LowConfidence = true }], exportPath);
+System.Globalization.CultureInfo.CurrentCulture = culture;
+var csv = File.ReadAllLines(exportPath);
+Check("the CSV export has the header and one row per reading, oldest first, with dots for decimals",
+    exported && csv.Length == 3
+    && csv[0] == "timestamp,provider,window,usedPercent,remainingPercent,resetAt,windowStart,confidence"
+    && csv[1] == "2026-12-02T11:00:00Z,codex,5h,30,70,2026-12-02T14:00:00Z,2026-12-02T09:00:00Z,low"
+    && csv[2] == "2026-12-02T12:00:00Z,codex,5h,40.5,59.5,2026-12-02T14:00:00Z,2026-12-02T09:00:00Z,high");
+Check("an export to a folder that cannot be written reports failure", !HistoryTools.ExportCsv([], Path.Combine(appData, "missing", "export.csv")));
+
+// Diagnostics leave out secrets and anything naming the person.
+var redacted = HistoryTools.Redact("""
+    note: token sk-ant-api03-abcdefghijk and Bearer eyJhbGciOi.eyJzdWIiOi.c2lnbmF0dXJl failed for sam@example.com
+    account 123e4567-e89b-12d3-a456-426614174000 at C:\Users\Sam.Smith\.claude\projects and D:\Work\Sam.Smith\logs
+    """, @"C:\Users\Sam.Smith", "Sam.Smith");
+Check("diagnostics remove tokens, emails, account ids and the user's name",
+    !redacted.Contains("sk-ant", StringComparison.Ordinal) && !redacted.Contains("eyJ", StringComparison.Ordinal) && !redacted.Contains("example.com", StringComparison.Ordinal)
+    && !redacted.Contains("123e4567", StringComparison.Ordinal) && !redacted.Contains("Sam.Smith", StringComparison.OrdinalIgnoreCase)
+    && redacted.Contains(@"%USERPROFILE%\.claude\projects", StringComparison.Ordinal));
+
+// Demo mode shows example data and never writes to, or replaces, the saved history.
+var realLine = $$$"""{"provider":"codex","timestamp":"{{{DateTimeOffset.UtcNow.AddMinutes(-5):o}}}","resetAt":"{{{DateTimeOffset.UtcNow.AddHours(3):o}}}","usedPercent":12,"remainingPercent":88,"windowDurationMins":300}""";
+var storedHistory = Path.Combine(appData, "snapshots.ndjson");
+File.WriteAllText(storedHistory, realLine + "\n");
+var before = File.ReadAllBytes(storedHistory);
+var filesBefore = Directory.GetFiles(appData).Length;
+var demoChecks = new List<(string, bool)>();
+var sta = new Thread(() =>
+{
+    AppSettings.Current.DemoMode = true;
+    try
+    {
+        var dashboard = new DashboardWindow();
+        dashboard.RefreshAsync(force: true).GetAwaiter().GetResult();
+        var shown = dashboard.ReadSnapshots();
+        demoChecks.Add(("demo mode shows example readings for every provider", ProviderInfo.All.All(p => QuotaWindow.For(p.Key, shown).Count > 0)));
+        var weekly = QuotaWindow.For("claude", shown).Last();
+        demoChecks.Add(("the demo's weekly window has enough history for a usual-pattern forecast and what-ifs",
+            weekly.Forecast.Basis == ForecastBasis.UsualPattern && Scenarios.For("claude", weekly, "medium", false, DateTimeOffset.UtcNow).Count > 0));
+        demoChecks.Add(("demo agents: Codex running two, Claude Code one, Gemini finished",
+            AgentActivity.For("codex") == new AgentActivity.Reading(AgentState.Working, 2) && AgentActivity.For("claude").Count == 1 && AgentActivity.For("gemini").State == AgentState.Finished));
+        demoChecks.Add(("demo mode cannot export history", !dashboard.ExportHistory(Path.Combine(appData, "demo-export.csv"))));
+        demoChecks.Add(("demo mode cannot reset history", !dashboard.ResetHistory()));
+        demoChecks.Add(("demo mode leaves the saved history, usage cache and alert record untouched",
+            File.ReadAllBytes(storedHistory).AsSpan().SequenceEqual(before) && Directory.GetFiles(appData).Length == filesBefore));
+        AppSettings.Current.DemoMode = false;
+        demoChecks.Add(("turning demo mode off shows the saved readings again", dashboard.ReadSnapshots() is [{ Provider: "codex", UsedPercent: 12 }]));
+    }
+    catch (Exception exception) { demoChecks.Add(($"demo dashboard ran ({exception.GetType().Name}: {exception.Message})", false)); }
+    finally { AppSettings.Current.DemoMode = false; }
+});
+sta.SetApartmentState(ApartmentState.STA);
+sta.Start();
+sta.Join();
+foreach (var (name, passed) in demoChecks) { Check(name, passed); }
+Check("the demo dashboard checks ran", demoChecks.Count == 7);
+
+Directory.Delete(appData, recursive: true);
 Console.WriteLine(failures == 0 ? "All checks passed." : $"{failures} check(s) failed.");
 return failures == 0 ? 0 : 1;

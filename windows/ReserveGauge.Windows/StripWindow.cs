@@ -125,7 +125,7 @@ public sealed class StripWindow : Window
     private static bool Moving => SystemParameters.ClientAreaAnimation && !Power.SavingEnergy();
 
     /// <summary>Runs the rising ink only while it can be seen: a working mark is shown and the strip is on screen.</summary>
-    private void Animate() => Logos.RunTide(Visibility == Visibility.Visible && Moving
+    private void Animate() => Logos.RunTide(Visibility == Visibility.Visible && Moving && AppSettings.Current.TaskbarActivity
         && Shown(AppSettings.Current, shown).Any(p => AgentActivity.For(p.Key).State == AgentState.Working));
 
     /// <summary>The providers chosen for the taskbar that have ever given a reading. One that was never
@@ -157,7 +157,8 @@ public sealed class StripWindow : Window
             var tip = latest is null || size is StripSize.Full or StripSize.Auto ? provider.Name : $"{provider.Name}: {percent} {settings.Noun} · {window} · {reset}";
             // As on the Mac's menu bar, a mark takes its colour, and the rising tide, only while that provider's agents work.
             var activity = AgentActivity.For(provider.Key);
-            var working = activity.State == AgentState.Working;
+            // "Show activity on the taskbar" off keeps every mark still and neutral, as the Mac's menu bar setting.
+            var working = settings.TaskbarActivity && activity.State == AgentState.Working;
             if (working) { tip += activity.Count > 1 ? $", {activity.Count} agents working" : ", agent working"; }
             Add(row, tip, Logos.Strip(provider.Key, light, working, Moving), value, caption, light, size == StripSize.Tiny);
         }
