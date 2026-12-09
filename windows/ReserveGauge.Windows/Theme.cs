@@ -82,6 +82,14 @@ internal static class Theme
         return button;
     }
 
+    /// <summary>Text that acts when clicked, like the Mac's plain buttons: no chip, brighter on hover.</summary>
+    internal static System.Windows.Controls.Button PlainButton(string label, Action action)
+    {
+        var button = new System.Windows.Controls.Button { Content = label, FontSize = 11, Padding = new Thickness(4, 4, 4, 4), Margin = new Thickness(10, 0, 0, 0), Style = (Style)Resources["Plain"] };
+        button.Click += (_, _) => action();
+        return button;
+    }
+
     internal static System.Windows.Controls.Button TextButton(string label, Action action)
     {
         var button = new System.Windows.Controls.Button { Content = label, FontSize = 11, Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(10, 0, 0, 0), Style = (Style)Resources["Chip"] };
@@ -122,6 +130,25 @@ internal static class Theme
                     <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="#26FFFFFF"/><Setter Property="Foreground" Value="#F2FFFFFF"/></Trigger>
                     <Trigger Property="IsPressed" Value="True"><Setter TargetName="b" Property="Opacity" Value="0.75"/></Trigger>
                     <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="#739EFF"/></Trigger>
+                  </ControlTemplate.Triggers>
+                </ControlTemplate>
+              </Setter.Value>
+            </Setter>
+          </Style>
+          <Style x:Key="Plain" TargetType="Button">
+            <Setter Property="Foreground" Value="#C4FFFFFF"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+              <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                  <Border x:Name="b" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                    <ContentPresenter x:Name="c" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                  </Border>
+                  <ControlTemplate.Triggers>
+                    <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="c" Property="Opacity" Value="0.8"/></Trigger>
+                    <Trigger Property="IsPressed" Value="True"><Setter TargetName="c" Property="Opacity" Value="0.6"/></Trigger>
+                    <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="#739EFF"/></Trigger>
+                    <Trigger Property="IsEnabled" Value="False"><Setter Property="Cursor" Value="Arrow"/></Trigger>
                   </ControlTemplate.Triggers>
                 </ControlTemplate>
               </Setter.Value>

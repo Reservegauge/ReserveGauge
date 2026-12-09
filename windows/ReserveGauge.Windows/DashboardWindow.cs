@@ -43,10 +43,37 @@ public sealed class DashboardWindow : Window
     internal event EventHandler<Alert>? AlertRaised;
     public event EventHandler? RequestExit;
 
+    private DateTime clickedOffAt = DateTime.MinValue;
+
+    /// <summary>
+    /// True just after a click elsewhere put the dashboard away. A click on the taskbar readings lands here first,
+    /// so that click means close, not open again.
+    /// </summary>
+    internal bool JustClickedOff => DateTime.UtcNow - clickedOffAt < TimeSpan.FromMilliseconds(500);
+
+    private const uint OwnerOf = 4; // GW_OWNER
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr GetWindow(IntPtr window, uint relation);
+
     public DashboardWindow()
     {
         // Closing only hides the dashboard, so the strip stays put. Quit and the tray menu exit.
         Closing += (_, e) => { e.Cancel = true; Hide(); };
+        // Like the Mac popover, clicking anywhere else puts it away. Checked once the click has settled, so a
+        // dialog the dashboard opened (Save for an export) keeps it open.
+        Deactivated += (_, _) => Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, () =>
+        {
+            if (!IsVisible || IsActive) { return; }
+            var handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+            var front = GetForegroundWindow();
+            if (front != IntPtr.Zero && GetWindow(front, OwnerOf) == handle) { return; }
+            clickedOffAt = DateTime.UtcNow;
+            Hide();
+        });
         Resources.MergedDictionaries.Add(Theme.Resources);
         Title = "ReserveGauge";
         Width = 420; Height = Math.Min(720, SystemParameters.WorkArea.Height - 24);
@@ -68,6 +95,7 @@ public sealed class DashboardWindow : Window
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.Children.Add(new Border { BorderBrush = Theme.Divider, BorderThickness = new Thickness(0, 0, 0, 1), Padding = new Thickness(16, 13, 14, 13), Child = header });
         scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = body };
+        SmoothScroll.Attach(scroll);
         // Reopened, it shows the latest readings (a closed dashboard is not redrawn) from the top, like the Mac popover.
         IsVisibleChanged += (_, e) => { if (e.NewValue is true) { Render(); scroll.ScrollToTop(); } };
         Grid.SetRow(scroll, 1); root.Children.Add(scroll);
@@ -311,11 +339,32 @@ public sealed class DashboardWindow : Window
         var row = new DockPanel();
         var right = new StackPanel { Orientation = Orientation.Horizontal };
         DockPanel.SetDock(right, Dock.Right);
-        right.Children.Add(Theme.Label("Forecasts are estimates", 11, Theme.Tertiary));
+        right.Children.Add(UpdateButton());
         right.Children.Add(Theme.TextButton("Quit", () => RequestExit?.Invoke(this, EventArgs.Empty)));
         row.Children.Add(right);
         row.Children.Add(status);
         return new Border { BorderBrush = Theme.Divider, BorderThickness = new Thickness(0, 1, 0, 0), Padding = new Thickness(16, 8, 14, 8), Child = row };
+    }
+
+    /// <summary>As on the Mac, plain text beside Quit that turns blue when an update is out. It checks only when clicked.</summary>
+    private static System.Windows.Controls.Button UpdateButton()
+    {
+        var button = Theme.PlainButton("Check for updates", () =>
+        {
+            if (Updates.Last?.Newer is not null) { Updates.OpenPage(); } else { _ = Updates.CheckNowAsync(); }
+        });
+        void Show()
+        {
+            var newer = Updates.Last?.Newer;
+            button.Content = Updates.Checking ? "Checking..." : newer is not null ? $"Update to {newer}"
+                : Updates.Last is null ? "Check for updates" : Updates.Last.Value.Latest ? "Up to date" : "Could not check";
+            button.IsEnabled = !Updates.Checking;
+            button.Foreground = newer is not null ? Theme.Accent : Updates.Checking ? Theme.Tertiary : Theme.Secondary;
+            button.ToolTip = newer is not null ? "Opens the release page to download it" : Updates.Last is null ? null : "Check again";
+        }
+        Updates.Changed += Show;
+        Show();
+        return button;
     }
 
     private Border ProviderCard(ProviderInfo provider, IReadOnlyList<QuotaWindow> windows, bool hasHistory)
@@ -430,11 +479,14 @@ public sealed class DashboardWindow : Window
         var track = new Border { Background = Theme.Track };
         Grid.SetColumnSpan(track, 3); bar.Children.Add(track);
         var solid = ((Media.SolidColorBrush)colour).Color;
-        bar.Children.Add(new Border
+        var fill = new Border
         {
             Background = new Media.LinearGradientBrush(Media.Color.FromArgb(217, solid.R, solid.G, solid.B), solid, 0),
             Effect = new System.Windows.Media.Effects.DropShadowEffect { Color = solid, BlurRadius = 6, ShadowDepth = 0, Opacity = 0.5 },
-        });
+        };
+        // The glow is drawn once and reused, rather than blurred again on every frame of a scroll.
+        fill.Loaded += (_, _) => fill.CacheMode = new Media.BitmapCache(Media.VisualTreeHelper.GetDpi(fill).DpiScaleX);
+        bar.Children.Add(fill);
         if (upper - stable > 0.4)
         {
             var change = new Grid();

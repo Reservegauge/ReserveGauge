@@ -218,39 +218,27 @@ internal static class SettingsView
     // Kept across rebuilds, which happen on every refresh while Settings is open.
     private static string? hookProblem;
     private static bool confirmingReset, resetFailed, exportFailed;
-    private static Updates.Result? updateResult;
-    private static bool checkingForUpdate;
-    private static Action? showUpdate;
 
     private static DockPanel UpdateRow()
     {
         var row = new DockPanel { LastChildFill = true };
         var words = Theme.Label("", 11.5, Theme.Secondary);
-        var check = Theme.TextButton("Check for updates", async () =>
-        {
-            if (checkingForUpdate) { return; }
-            checkingForUpdate = true;
-            showUpdate?.Invoke();
-            updateResult = await Updates.CheckAsync();
-            checkingForUpdate = false;
-            showUpdate?.Invoke();
-        });
-        var open = Theme.TextButton("Download", () =>
-        {
-            if (updateResult?.Page is { } page) { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(page) { UseShellExecute = true })?.Dispose(); }
-        });
+        var check = Theme.TextButton("Check for updates", () => _ = Updates.CheckNowAsync());
+        var open = Theme.TextButton("Download", Updates.OpenPage);
         DockPanel.SetDock(check, Dock.Right);
         DockPanel.SetDock(open, Dock.Right);
         row.Children.Add(check);
         row.Children.Add(open);
         row.Children.Add(words);
-        showUpdate = () =>
+        void Show()
         {
-            words.Text = checkingForUpdate ? "Checking..." : updateResult?.Message ?? $"Version {Updates.Current}";
-            check.IsEnabled = !checkingForUpdate;
-            open.Visibility = !checkingForUpdate && updateResult?.Page is not null ? Visibility.Visible : Visibility.Collapsed;
-        };
-        showUpdate();
+            words.Text = Updates.Checking ? "Checking..." : Updates.Last?.Message ?? $"Version {Updates.Current}";
+            check.IsEnabled = !Updates.Checking;
+            open.Visibility = !Updates.Checking && Updates.Last?.Page is not null ? Visibility.Visible : Visibility.Collapsed;
+        }
+        Updates.Changed += Show;
+        row.Unloaded += (_, _) => Updates.Changed -= Show;
+        Show();
         return row;
     }
 

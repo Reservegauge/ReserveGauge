@@ -64,9 +64,9 @@ Check("a new complete report can restore five-hour quota",
 // The release list mixes Mac releases with Windows previews, and versions must compare as numbers.
 using var releaseList = JsonDocument.Parse("""[{"tag_name":"v1.0.133","draft":false},{"tag_name":"windows-v0.1.9-preview.1","draft":false},{"tag_name":"windows-v0.1.10-preview.1","draft":false},{"tag_name":"windows-v0.2.0-preview.1","draft":true}]""");
 Check("the update check offers the newest published Windows preview",
-    Updates.Compare(releaseList.RootElement, new Version(0, 1, 7)) is { Message: "Version 0.1.10 is available.", Page: "https://github.com/Reservegauge/ReserveGauge/releases/tag/windows-v0.1.10-preview.1" });
+    Updates.Compare(releaseList.RootElement, new Version(0, 1, 7)) is { Message: "Version 0.1.10 is available.", Page: "https://github.com/Reservegauge/ReserveGauge/releases/tag/windows-v0.1.10-preview.1", Latest: false } newer && newer.Newer == new Version(0, 1, 10));
 Check("the newest preview is not offered an update",
-    Updates.Compare(releaseList.RootElement, new Version(0, 1, 10)) is { Message: "You have the latest version.", Page: null });
+    Updates.Compare(releaseList.RootElement, new Version(0, 1, 10)) is { Message: "You have the latest version.", Page: null, Newer: null, Latest: true });
 
 // Grok accounts on unified billing report a weekly credit percentage; their monthly view reads zero allowance.
 using var grokWeekly = JsonDocument.Parse("""{"config":{"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","start":"2026-11-27T20:10:29Z","end":"2026-12-04T20:10:29Z"},"creditUsagePercent":2}}""");
@@ -275,6 +275,13 @@ IReadOnlyList<(ProviderInfo, IReadOnlyList<QuotaWindow>)> two = [(codexInfo, [ca
 Check("auto focus follows the window most at risk", ForecastCard.Pick(two, null)?.Item1.Key == "claude");
 Check("a pinned window is kept", ForecastCard.Pick(two, new ForecastFocus("codex", 10_080))?.Item1.Key == "codex");
 Check("a pinned window that is no longer reported falls back to auto", ForecastCard.Pick(two, new ForecastFocus("codex", 300))?.Item1.Key == "claude");
+// A quick flick of two notches travels two notches, not one and a bit, and never past either end.
+Check("a wheel step adds to a scroll still under way", SmoothScroll.Next(100, 60, true, -120, 3, 1000) == 148);
+Check("a wheel step from rest starts where the view is", SmoothScroll.Next(100, 60, false, -120, 3, 1000) == 108);
+Check("smooth scrolling stops at the top and bottom", SmoothScroll.Next(10, 10, false, 120, 3, 1000) == 0 && SmoothScroll.Next(990, 990, false, -120, 3, 1000) == 1000);
+Check("smooth scrolling moves at the same speed on fast and slow displays",
+    Math.Abs(SmoothScroll.Step(SmoothScroll.Step(0, 100, 1 / 120.0), 100, 1 / 120.0) - SmoothScroll.Step(0, 100, 1 / 60.0)) < 0.01);
+Check("smooth scrolling lands exactly on its target", SmoothScroll.Step(99.7, 100, 1 / 60.0) == 100);
 // With nothing running out, auto shows the window expected to have least left at reset, not the first listed.
 var tighterWeek = new QuotaWindow(At(0, 41) with { Provider = "claude" }, new ForecastAssessment(PaceStatus.Safe, 84, null));
 Check("auto focus picks the on-track window with least left at reset", ForecastCard.Pick([(codexInfo, [calmWeek]), (claudeInfo, [tighterWeek])], null)?.Item1.Key == "claude");

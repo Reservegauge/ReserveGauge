@@ -39,7 +39,7 @@ public static class Program
         AgentActivity.Start();
         var strip = new StripWindow();
         // A second click on the readings puts the dashboard away again.
-        strip.Clicked += (_, _) => { if (dashboard.IsVisible) { dashboard.Hide(); } else { Show(dashboard); } };
+        strip.Clicked += (_, _) => { if (dashboard.IsVisible) { dashboard.Hide(); } else if (!dashboard.JustClickedOff) { Show(dashboard); } };
         strip.ContextMenu = CreateStripMenu(application, dashboard);
         dashboard.TrayTextChanged += (_, text) => { tray.Text = text; strip.Update(dashboard.ReadSnapshots()); };
         // Windows shows a tray balloon as a notification.
