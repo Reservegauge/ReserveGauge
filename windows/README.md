@@ -4,23 +4,22 @@ A taskbar strip and dashboard showing how much Codex, Claude Code, Grok and Goog
 Antigravity quota is left, when each window resets, and whether your recent pace
 will reach it.
 
-This is an early preview for Windows 11 (x64). It has been used on one PC. The
-download is not code-signed, so Windows SmartScreen will warn before first run.
+This is an unsigned preview for Windows 11 (x64). Windows SmartScreen may warn before first run.
 
 ## Run it
 
 With Node.js 18 or later, `npx -y reservegauge --start` downloads, checks and starts it
 ([installer](npm/README.md)). Or:
 
-Download `ReserveGauge-Windows-preview.zip`, unzip it and run `ReserveGauge.exe`.
+[Download the preview ZIP](https://reservegauge.com/download/windows), unzip it and run `ReserveGauge.exe`.
 Nothing else needs installing. Click the readings in the taskbar to open the
 dashboard and click them again to close it. Right-click them for a menu. The
 sliders button opens settings, including Start with Windows.
 
-The readings show only providers that have given a reading, and never cover an
-app icon. On Auto they sit beside the clock; if apps crowd that space they use
+The strip shows only providers that have given a reading. In Auto mode it sits
+beside the clock. If apps crowd that space it uses
 free space further left, in a smaller size if needed, and failing that sit just
-above the taskbar. Settings offer four sizes (Full, Short, Compact, Tiny), three
+above the taskbar. Settings offer Auto and four fixed sizes (Full, Short, Compact, Tiny), three
 spacings and a position (Auto, Left, Right, Above). You can also drag the
 readings along the taskbar. Hover a small size for the window and reset time.
 
@@ -57,14 +56,16 @@ press it, and opens the download page if there is a newer preview. It installs n
 ReserveGauge does not store or log credentials,
 and has no analytics. Readings and settings stay in `%LOCALAPPDATA%\ReserveGauge`.
 
+## Dashboard
+
+- The forecast chart shows recorded usage and the projected path to reset. Smart uses local history, so estimates depend on the readings available on this PC. What-ifs compare how different usage rates would affect the selected window.
+- The Agents card and taskbar show activity for Codex, Claude Code and Gemini via Antigravity, including through T3 Code. Claude Code activity can also use optional hooks.
+- Trends and Daily usage use local Codex and Claude Code transcripts. Daily usage can show estimated spend. Extra usage appears when the provider reports it for the account.
+
 ## Limits of the preview
 
-- Forecasts are a straight line from recent use. The Mac app also learns your
-  usual pattern, so expect Windows to look harsher after a busy few hours.
-- The strip uses the primary, bottom taskbar only. It finds the app buttons through
-  Windows accessibility; anything that does not report itself that way may not be
-  avoided. It hides behind full-screen apps.
-- No charts, alerts, spend tracking or running-agent list yet.
+- The strip uses the primary, bottom taskbar. It finds app buttons through Windows accessibility. Items that do not report their bounds may overlap the strip. The strip hides behind full-screen apps.
+- GitHub Copilot quota and quota alerts are currently Mac features.
 
 ## Build
 
