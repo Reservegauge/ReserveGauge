@@ -35,11 +35,21 @@ brew install --cask reservegauge/tap/reservegauge
 ## Windows taskbar
 
 <p align="center">
-  <img src="assets/readme/windows.webp" width="430" alt="Windows dashboard with example provider quotas and readings in the taskbar">
-  <br><sub>Sample quota cards and the Windows taskbar strip.</sub>
+  <img src="assets/readme/windows.webp" width="430" alt="Windows dashboard in demo mode with running agents, quota cards, a forecast chart and readings in the taskbar">
+  <br><sub>Demo mode on Windows: agents at work, quota cards, the forecast and the taskbar readings.</sub>
 </p>
 
-Click the taskbar readings to open the dashboard. The current preview includes a Smart forecast chart, what-if projections, trends and daily usage. It shows activity for Codex, Claude Code and Gemini via Antigravity, including Antigravity sessions in T3 Code. Choose the strip’s size, spacing and position in Settings.
+Click the taskbar readings to open the dashboard. The current preview includes a Smart forecast chart, what-if projections, trends and daily usage. It shows activity for Codex, Claude Code and Gemini via Antigravity, including Antigravity sessions in T3 Code. Alerts arrive as Windows notifications for usage, pace and resets, and demo mode lets you look around without signing in.
+
+<p align="center">
+  <img src="assets/readme/windows-settings.webp" width="700" alt="Windows Display settings with a live taskbar preview and size, spacing and position choices, beside the Alerts settings">
+</p>
+
+Choose which providers appear on the dashboard and the taskbar, and the readings' size, spacing and position, with a live preview. Auto picks the fullest size that fits beside your app icons.
+
+<p align="center">
+  <img src="assets/readme/windows-sizes.webp" width="460" alt="Taskbar readings in the Full, Short, Compact and Tiny sizes">
+</p>
 
 For Windows 11 x64. [Download the ZIP](https://reservegauge.com/download/windows), extract it and open `ReserveGauge.exe`. This preview is unsigned, so SmartScreen may warn on first run. With Node.js 18 or later, you can also use the npm installer.
 

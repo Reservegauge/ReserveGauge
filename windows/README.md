@@ -65,7 +65,7 @@ and has no analytics. Readings and settings stay in `%LOCALAPPDATA%\ReserveGauge
 ## Limits of the preview
 
 - The strip uses the primary, bottom taskbar. It finds app buttons through Windows accessibility. Items that do not report their bounds may overlap the strip. The strip hides behind full-screen apps.
-- GitHub Copilot quota and quota alerts are currently Mac features.
+- GitHub Copilot quota is currently a Mac feature.
 
 ## Build
 
