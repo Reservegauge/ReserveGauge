@@ -645,6 +645,15 @@ sta.Join();
 foreach (var (name, passed) in demoChecks) { Check(name, passed); }
 Check("the demo dashboard checks ran", demoChecks.Count == 7);
 
+// The Start menu entry, in a scratch folder: written once, left alone when right, and moved when the app moves.
+StartMenu.Folder = Path.Combine(appData, "Programs");
+var oldCopy = Path.Combine(appData, "old", "ReserveGauge.exe");
+var newCopy = Path.Combine(appData, "new", "ReserveGauge.exe");
+var made = StartMenu.Ensure(oldCopy);
+Check("a missing Start menu entry is created for the app", made && string.Equals(StartMenu.Target(StartMenu.ShortcutPath), oldCopy, StringComparison.OrdinalIgnoreCase));
+Check("a correct Start menu entry is left alone", !StartMenu.Ensure(oldCopy));
+Check("the Start menu entry follows the app to a new folder", StartMenu.Ensure(newCopy) && string.Equals(StartMenu.Target(StartMenu.ShortcutPath), newCopy, StringComparison.OrdinalIgnoreCase));
+
 Directory.Delete(appData, recursive: true);
 Console.WriteLine(failures == 0 ? "All checks passed." : $"{failures} check(s) failed.");
 return failures == 0 ? 0 : 1;

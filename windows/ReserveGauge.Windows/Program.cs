@@ -22,6 +22,9 @@ public static class Program
         using var openRequest = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\ReserveGauge.Windows.Open");
         using var onlyCopy = new Mutex(true, @"Local\ReserveGauge.Windows", out var first);
         if (!first) { openRequest.Set(); return; }
+        // After a crash (say the graphics driver resets), Windows starts it again, once it had run a minute.
+        _ = RegisterApplicationRestart(null, RestartNotOnPatch | RestartNotOnReboot);
+        if (Environment.ProcessPath is { } app) { StartMenu.Ensure(app); }
         var firstRun = !AppSettings.Exists;
         if (firstRun) { AppSettings.Current.Save(); }
         _ = new System.Windows.Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
@@ -61,6 +64,11 @@ public static class Program
 
     [DllImport("kernel32.dll")]
     private static extern bool AttachConsole(int processId);
+
+    private const int RestartNotOnPatch = 4, RestartNotOnReboot = 8;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegisterApplicationRestart(string? commandLine, int flags);
 
     private static Forms.ContextMenuStrip CreateMenu(Forms.ApplicationContext application, DashboardWindow dashboard)
     {

@@ -128,6 +128,46 @@ internal static class AppData
     internal static string File(string name) => Path.Combine(Folder, name);
 }
 
+/// <summary>
+/// A Start menu entry, so ReserveGauge can be found and reopened like any app. Written on each launch when missing
+/// or pointing at an old copy, so it follows the app when its folder moves.
+/// </summary>
+internal static class StartMenu
+{
+    internal static string Folder { get; set; } = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+
+    internal static string ShortcutPath => Path.Combine(Folder, "ReserveGauge.lnk");
+
+    /// <summary>Returns true when it wrote the shortcut. Never throws: a missing entry must not stop the app starting.</summary>
+    internal static bool Ensure(string app)
+    {
+        try
+        {
+            if (Target(ShortcutPath) is { } current && string.Equals(current, app, StringComparison.OrdinalIgnoreCase)) { return false; }
+            Directory.CreateDirectory(Folder);
+            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell")!)!;
+            var link = shell.CreateShortcut(ShortcutPath);
+            link.TargetPath = app;
+            link.WorkingDirectory = Path.GetDirectoryName(app);
+            link.IconLocation = app + ",0";
+            link.Description = "AI coding usage limits and forecasts";
+            link.Save();
+            return true;
+        }
+        catch (Exception exception) when (exception is System.Runtime.InteropServices.COMException or IOException or UnauthorizedAccessException or Microsoft.CSharp.RuntimeBinder.RuntimeBinderException)
+        {
+            return false;
+        }
+    }
+
+    internal static string? Target(string shortcut)
+    {
+        if (!File.Exists(shortcut)) { return null; }
+        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell")!)!;
+        return (string?)shell.CreateShortcut(shortcut).TargetPath;
+    }
+}
+
 /// <summary>The per-user Run entry is the record of "Start with Windows".</summary>
 internal static class Startup
 {
