@@ -11,10 +11,34 @@ enum ForecastEngine {
         now: Date = Date()
     ) -> ForecastResult {
 
-        let sorted = rawSnapshots.filter { $0.provider == provider && $0.windowKind == window && $0.timestamp <= now }
-            .sorted { $0.timestamp < $1.timestamp }
-        let series = sorted.last.map { anchor in
-            BurnRateCalculator.latestSeries(sorted.filter { RecentQuotaForecast.sameQuota($0, as: anchor) })
+        var allMatch = true
+        var alreadySorted = true
+        var prevTs = Date.distantPast
+        for s in rawSnapshots {
+            if s.provider != provider || s.windowKind != window || s.timestamp > now {
+                allMatch = false
+                break
+            }
+            if s.timestamp < prevTs { alreadySorted = false }
+            prevTs = s.timestamp
+        }
+        let sorted: [UsageSnapshot]
+        if allMatch {
+            sorted = alreadySorted ? rawSnapshots : rawSnapshots.sorted { $0.timestamp < $1.timestamp }
+        } else {
+            let filtered = rawSnapshots.filter { $0.provider == provider && $0.windowKind == window && $0.timestamp <= now }
+            var filteredSorted = true
+            if filtered.count > 1 {
+                for i in 1..<filtered.count where filtered[i].timestamp < filtered[i - 1].timestamp {
+                    filteredSorted = false
+                    break
+                }
+            }
+            sorted = filteredSorted ? filtered : filtered.sorted { $0.timestamp < $1.timestamp }
+        }
+        let series: [UsageSnapshot] = sorted.last.map { anchor -> [UsageSnapshot] in
+            let sameAll = sorted.allSatisfy { RecentQuotaForecast.sameQuota($0, as: anchor) }
+            return BurnRateCalculator.latestSeries(sameAll ? sorted : sorted.filter { RecentQuotaForecast.sameQuota($0, as: anchor) })
         } ?? []
 
         // Base shell with whatever current state we have.
@@ -163,7 +187,12 @@ enum ForecastEngine {
                 .map { CalibratedProjection($0, activeDays: 0) }
         }
     ) -> (forecast: ForecastResult, calibration: CalibratedProjection?, anchor: UsageSnapshot?) {
-        let series = snapshots.filter { $0.provider == provider && $0.windowKind == window && $0.timestamp <= now }
+        let series: [UsageSnapshot]
+        if snapshots.allSatisfy({ $0.provider == provider && $0.windowKind == window && $0.timestamp <= now }) {
+            series = snapshots
+        } else {
+            series = snapshots.filter { $0.provider == provider && $0.windowKind == window && $0.timestamp <= now }
+        }
         var result = forecast(provider: provider, window: window, snapshots: series, basis: basis, now: now)
         guard [.sevenDay, .weekly, .monthly].contains(window),
               result.status != .limited, result.status != .noData,
@@ -221,11 +250,19 @@ enum ForecastEngine {
               usual.status != .limited, usual.status != .noData,
               let usualEnd = usual.projectedUsedAtReset, usualEnd.isFinite,
               let reset = usual.resetAt, reset > now else { return usual }
-        let matching = snapshots.filter {
+        let rawMatching = snapshots.filter {
             $0.provider == usual.provider && $0.windowKind == usual.windowKind
                 && $0.sourceConfidence != .low && $0.timestamp <= now
                 && $0.resetAt.map { abs($0.timeIntervalSince(reset)) <= BurnRateCalculator.resetTimeChangeThreshold } == true
-        }.sorted { $0.timestamp < $1.timestamp }
+        }
+        var matchingSorted = true
+        if rawMatching.count > 1 {
+            for i in 1..<rawMatching.count where rawMatching[i].timestamp < rawMatching[i - 1].timestamp {
+                matchingSorted = false
+                break
+            }
+        }
+        let matching = matchingSorted ? rawMatching : rawMatching.sorted { $0.timestamp < $1.timestamp }
         guard let latest = matching.last,
               now.timeIntervalSince(latest.timestamp) <= 3600 else { return usual }
         let quota = matching.filter { RecentQuotaForecast.sameQuota($0, as: latest) }

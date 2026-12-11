@@ -1,6 +1,23 @@
 import Foundation
 
 enum AntigravityUsage: Equatable, Sendable {
+    static let source = "antigravity.cli"
+
+    struct BucketKey: Hashable, Sendable {
+        let groupKey: String?
+        let windowKind: WindowKind
+
+        init(groupKey: String?, windowKind: WindowKind) {
+            self.groupKey = groupKey
+            self.windowKind = windowKind
+        }
+
+        init(groupName: String, window: Bucket.Window) {
+            self.groupKey = AntigravityUsage.normalizedGroupKey(groupName)
+            self.windowKind = window == .fiveHour ? .fiveHour : .weekly
+        }
+    }
+
     case loading
     case unavailable(String)
     case current([Group])
@@ -11,12 +28,35 @@ enum AntigravityUsage: Equatable, Sendable {
         var id: String { name }
 
         fileprivate var isPartnerModels: Bool {
-            name.caseInsensitiveCompare("Claude and GPT models") == .orderedSame
+            AntigravityUsage.isPartnerGroupName(name)
         }
 
         var displayName: String {
-            isPartnerModels ? "Claude and GPT in Antigravity" : name
+            AntigravityUsage.displayGroupName(name)
         }
+    }
+
+    static func normalizedGroupKey(_ name: String) -> String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    static func groupKey(for snapshot: UsageSnapshot) -> String? {
+        if let name = snapshot.limitName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return normalizedGroupKey(name)
+        }
+        return snapshot.limitId
+    }
+
+    static func limitId(groupName: String, window: Bucket.Window) -> String {
+        "antigravity:\(normalizedGroupKey(groupName)):\(window.rawValue)"
+    }
+
+    static func isPartnerGroupName(_ name: String?) -> Bool {
+        name?.caseInsensitiveCompare("Claude and GPT models") == .orderedSame
+    }
+
+    static func displayGroupName(_ name: String) -> String {
+        isPartnerGroupName(name) ? "Claude and GPT in Antigravity" : name
     }
 
     struct Bucket: Equatable, Identifiable, Sendable {
@@ -102,10 +142,41 @@ enum AntigravityUsage: Equatable, Sendable {
         }.map(\.remaining).min()
     }
 
-    static func read() -> Self {
+    static func cliPath() -> String? {
         let local = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".local/bin/agy").path
-        guard let cli = Shell.which("agy") ?? (FileManager.default.isExecutableFile(atPath: local) ? local : nil) else {
+        return Shell.which("agy") ?? (FileManager.default.isExecutableFile(atPath: local) ? local : nil)
+    }
+
+    /// Convert current active Antigravity quota buckets into isolated per-group
+    /// snapshots suitable for local history persistence and forecasting.
+    static func snapshots(from groups: [Group], at now: Date = Date()) -> [UsageSnapshot] {
+        var out: [UsageSnapshot] = []
+        for group in groups {
+            for bucket in group.buckets where bucket.isCurrent(at: now) {
+                let remainingPct = min(100, max(0, bucket.remaining * 100))
+                let usedPct = 100 - remainingPct
+                let windowKind: WindowKind = bucket.window == .fiveHour ? .fiveHour : .weekly
+                out.append(UsageSnapshot(
+                    provider: .antigravity,
+                    timestamp: now,
+                    windowKind: windowKind,
+                    usedPercent: usedPct,
+                    remainingPercent: remainingPct,
+                    resetAt: bucket.reset,
+                    windowDurationMins: bucket.window == .fiveHour ? 300 : 10_080,
+                    limitId: limitId(groupName: group.name, window: bucket.window),
+                    limitName: group.name,
+                    source: source,
+                    sourceConfidence: .high
+                ))
+            }
+        }
+        return out
+    }
+
+    static func read() -> Self {
+        guard let cli = cliPath() else {
             return .unavailable("Install the Antigravity CLI and sign in to check quota.")
         }
         // Probe the standalone subcommand. Never send /usage as a prompt on older clients.
@@ -120,4 +191,11 @@ enum AntigravityUsage: Equatable, Sendable {
         }
         return parse(reply.stdout)
     }
+}
+
+final class AntigravityProvider: UsageProvider {
+    let provider: Provider = .antigravity
+    var isAvailable: Bool { AntigravityUsage.cliPath() != nil }
+    var health = ProviderHealth(state: .idle, detail: "Managed by AppState", lastUpdate: nil, lastError: nil)
+    func currentSnapshots() -> [UsageSnapshot] { [] }
 }

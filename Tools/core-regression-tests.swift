@@ -502,6 +502,97 @@ enum CoreRegressionTests {
               grouped.filter { $0.recommendation.status == .watch }.map(\.providers) == [[.codex, .claude]])
         check("combining Watch actions does not combine or displace imminent advice",
               grouped.first?.recommendation.status == .limitLikely && grouped.first?.providers == [.codex])
+
+        // Antigravity multi-group isolation: per-group SnapshotStore lookup, compaction,
+        // and forecast isolation must keep distinct model groups strictly separate.
+        do {
+            let agStore = SnapshotStore()
+            agStore.reset()
+            let t0 = Date()
+            let reset = t0.addingTimeInterval(6 * 86_400)
+            let geminiId = "antigravity:gemini models:weekly"
+            let partnerId = "antigravity:claude and gpt models:weekly"
+            for i in 0..<4 {
+                let ts = t0.addingTimeInterval(Double(i - 3) * 600)
+                agStore.append(UsageSnapshot(
+                    provider: .antigravity, timestamp: ts, windowKind: .weekly,
+                    usedPercent: Double(10 + i * 5), resetAt: reset, windowDurationMins: 10_080,
+                    limitId: geminiId, limitName: "Gemini Models",
+                    source: "antigravity.cli", sourceConfidence: .high))
+                agStore.append(UsageSnapshot(
+                    provider: .antigravity, timestamp: ts.addingTimeInterval(30), windowKind: .weekly,
+                    usedPercent: 80, resetAt: reset, windowDurationMins: 10_080,
+                    limitId: partnerId, limitName: "Claude and GPT models",
+                    source: "antigravity.cli", sourceConfidence: .high))
+            }
+            check("SnapshotStore.latest(limitId:) returns the latest reading per Antigravity group",
+                  agStore.latest(provider: .antigravity, window: .weekly, limitId: geminiId)?.usedPercent == 25
+                      && agStore.latest(provider: .antigravity, window: .weekly, limitId: partnerId)?.usedPercent == 80)
+
+            let repeatedAgStore = SnapshotStore()
+            repeatedAgStore.reset()
+            for step in 0..<3 {
+                let ts = t0.addingTimeInterval(Double(step) * 30)
+                repeatedAgStore.append(UsageSnapshot(
+                    provider: .antigravity, timestamp: ts, windowKind: .weekly,
+                    usedPercent: 15, resetAt: reset, windowDurationMins: 10_080,
+                    limitId: geminiId, limitName: "Gemini Models",
+                    source: "antigravity.cli", sourceConfidence: .high))
+                repeatedAgStore.append(UsageSnapshot(
+                    provider: .antigravity, timestamp: ts.addingTimeInterval(10), windowKind: .weekly,
+                    usedPercent: 50, resetAt: reset, windowDurationMins: 10_080,
+                    limitId: partnerId, limitName: "Claude and GPT models",
+                    source: "antigravity.cli", sourceConfidence: .high))
+            }
+            repeatedAgStore.compact(retentionDays: 7)
+            let compacted = repeatedAgStore.all()
+            check("SnapshotStore.compact deduplicates interleaved Antigravity groups independently",
+                  compacted.filter { $0.limitId == geminiId }.count == 1
+                      && compacted.filter { $0.limitId == partnerId }.count == 1)
+
+            let claudeCompactStore = SnapshotStore()
+            claudeCompactStore.reset()
+            for step in 0..<2 {
+                let ts = t0.addingTimeInterval(Double(step) * 30)
+                claudeCompactStore.append(UsageSnapshot(
+                    provider: .claude, timestamp: ts, windowKind: .weekly,
+                    usedPercent: 12, resetAt: reset, windowDurationMins: 10_080,
+                    limitId: "claude-sonnet", source: "claude.oauth", sourceConfidence: .high))
+                claudeCompactStore.append(UsageSnapshot(
+                    provider: .claude, timestamp: ts.addingTimeInterval(5), windowKind: .weekly,
+                    usedPercent: 24, resetAt: reset, windowDurationMins: 10_080,
+                    limitId: "claude-opus", source: "claude.oauth", sourceConfidence: .high))
+            }
+            claudeCompactStore.compact(retentionDays: 7)
+            check("SnapshotStore.compact keeps existing interleaved Claude scoped-weekly retention intact",
+                  claudeCompactStore.all().count == 4)
+            claudeCompactStore.reset()
+
+            let geminiSeries = [
+                UsageSnapshot(provider: .antigravity, timestamp: t0.addingTimeInterval(-3600), windowKind: .weekly,
+                              usedPercent: 10, resetAt: reset, windowDurationMins: 10_080,
+                              limitId: geminiId, limitName: "Gemini Models",
+                              source: "antigravity.cli", sourceConfidence: .high),
+                UsageSnapshot(provider: .antigravity, timestamp: t0, windowKind: .weekly,
+                              usedPercent: 10, resetAt: reset, windowDurationMins: 10_080,
+                              limitId: geminiId, limitName: "Gemini Models",
+                              source: "antigravity.cli", sourceConfidence: .high)
+            ]
+            let partnerSpike = UsageSnapshot(
+                provider: .antigravity, timestamp: t0.addingTimeInterval(-1800), windowKind: .weekly,
+                usedPercent: 95, resetAt: reset, windowDurationMins: 10_080,
+                limitId: partnerId, limitName: "Claude and GPT models",
+                source: "antigravity.cli", sourceConfidence: .high)
+            let isoGemini = ForecastEngine.selection(provider: .antigravity, window: .weekly,
+                                                     snapshots: geminiSeries, basis: .smart, now: t0).forecast
+            let mixedGemini = ForecastEngine.selection(provider: .antigravity, window: .weekly,
+                                                       snapshots: geminiSeries + [partnerSpike], basis: .smart, now: t0).forecast
+            check("Antigravity group forecasts keep separate model groups isolated",
+                  !RecentQuotaForecast.sameQuota(geminiSeries[0], as: partnerSpike)
+                      && isoGemini.currentUsedPercent == 10 && isoGemini == mixedGemini)
+            agStore.reset()
+        }
+
         print("\n\(checks - failures)/\(checks) core regression checks passed.")
         exit(failures == 0 ? 0 : 1)
     }

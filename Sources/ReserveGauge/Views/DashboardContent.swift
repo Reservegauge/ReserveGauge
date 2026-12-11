@@ -14,6 +14,7 @@ struct DashboardContent: View {
         let settings = state.settings
         let selected = settings.dashboardProviders
         let cards = selected.filter { item in
+            if item == .antigravity { return true }
             guard let provider = item.forecastProvider else { return true }
             return state.primaryForecast(provider) != nil || state.longForecast(provider) != nil
                 || state.quotaUnavailableReasons[provider] != nil
@@ -46,13 +47,15 @@ struct DashboardContent: View {
     private func providerCards(_ cards: [DisplayProvider]) -> some View {
         VStack(spacing: 10) {
             ForEach(cards) { item in
-                if let provider = item.forecastProvider {
-                    ProviderSummaryCard(provider: provider)
-                } else if item == .antigravity {
+                if item == .antigravity {
                     AntigravityUsageCard(
                         usage: state.antigravityDashboardUsage,
                         showRemaining: state.settings.showRemaining,
-                        freshness: state.antigravityFreshnessLabel())
+                        freshness: state.antigravityFreshnessLabel(),
+                        forecasts: state.antigravityGroupForecasts,
+                        hiddenPartnerNotice: state.hiddenAntigravityPartnerNotice)
+                } else if let provider = item.forecastProvider {
+                    ProviderSummaryCard(provider: provider)
                 }
             }
         }

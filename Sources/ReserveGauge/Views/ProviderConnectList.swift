@@ -9,25 +9,32 @@ struct ProviderConnectList: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             ForEach(providers, id: \.self) { provider in
-                let status = ProviderConnectionPresentation.resolve(
-                    provider: provider, connection: state.providerConnections[provider],
-                    health: state.providerHealth[provider], snapshots: state.workingSnapshots,
-                    demoMode: state.settings.demoMode,
-                    unavailableQuotaReason: state.quotaUnavailableReasons[provider])
-                connectionRow(name: provider.displayName) {
-                    Text(status.text)
-                        .font(.system(size: 10))
-                        .foregroundStyle(status.isSuccess ? Theme.safe : Theme.textSecondary)
-                }
-            }
-            if state.settings.trackedDisplayProviders.contains(.antigravity) {
-                connectionRow(name: DisplayProvider.antigravity.name) {
-                    if case .unavailable(let message) = state.antigravityUsage {
-                        Text(message)
+                if provider == .antigravity {
+                    if state.settings.trackedDisplayProviders.contains(.antigravity) {
+                        connectionRow(name: DisplayProvider.antigravity.name) {
+                            if state.settings.demoMode {
+                                Text("Sample data")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(Theme.textSecondary)
+                            } else if case .unavailable(let message) = state.antigravityUsage {
+                                Text(message)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(Theme.textSecondary)
+                            } else {
+                                ProviderReadingLabel(freshness: state.antigravityFreshnessLabel(), source: "CLI")
+                            }
+                        }
+                    }
+                } else {
+                    let status = ProviderConnectionPresentation.resolve(
+                        provider: provider, connection: state.providerConnections[provider],
+                        health: state.providerHealth[provider], snapshots: state.workingSnapshots,
+                        demoMode: state.settings.demoMode,
+                        unavailableQuotaReason: state.quotaUnavailableReasons[provider])
+                    connectionRow(name: provider.displayName) {
+                        Text(status.text)
                             .font(.system(size: 10))
-                            .foregroundStyle(Theme.textSecondary)
-                    } else {
-                        ProviderReadingLabel(freshness: state.antigravityFreshnessLabel(), source: "CLI")
+                            .foregroundStyle(status.isSuccess ? Theme.safe : Theme.textSecondary)
                     }
                 }
             }

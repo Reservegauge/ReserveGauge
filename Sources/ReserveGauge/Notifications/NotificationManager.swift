@@ -35,6 +35,7 @@ final class NotificationManager {
         var forecast: ForecastResult
         var label: String
         var pace: PaceResult?
+        var keyPrefix: String? = nil
     }
 
     static func eligibleForWarnings(_ reading: UsageSnapshot, health: ProviderHealth?, now: Date) -> Bool {
@@ -42,43 +43,66 @@ final class NotificationManager {
             && (0...3600).contains(now.timeIntervalSince(reading.timestamp))
     }
 
+    struct PendingWarning: Equatable {
+        var key: String
+        var cooldown: TimeInterval
+        var title: String
+        var body: String
+    }
+
     func evaluate(warnings: [WindowWarning], settings: AppSettings, now: Date = Date()) {
         guard !muted(settings, now: now) else { return }
+        for item in Self.pendingWarnings(warnings, settings: settings, now: now) {
+            fire(key: item.key, cooldown: item.cooldown, title: item.title, body: item.body)
+        }
+    }
+
+    static func pendingWarnings(_ warnings: [WindowWarning], settings: AppSettings, now: Date = Date()) -> [PendingWarning] {
         let t = settings.notificationThresholds
         let cooldown = settings.notificationCooldownMinutes * 60
+        var pending: [PendingWarning] = []
 
         for warning in warnings {
             let f = warning.forecast, window = warning.label
             let long = [.weekly, .sevenDay, .monthly].contains(f.windowKind)
+            let baseKey = warning.keyPrefix ?? f.id
+            let fiveHourKey = warning.keyPrefix ?? "\(f.provider.rawValue)-5h"
+            let titleScope = warning.keyPrefix != nil ? "\(window) " : ""
             guard f.status != .noData, f.status != .unknown,
                   let reset = f.resetAt, reset > now else { continue }
             if f.windowKind == .fiveHour, f.currentUsedPercent >= t.fiveHourUsageAbove {
-                fire(key: "\(f.provider.rawValue)-5h-usage", cooldown: cooldown,
-                     title: "\(f.provider.displayName) 5h usage high",
-                     body: "5h usage is above \(Int(t.fiveHourUsageAbove))% (now \(NumberFormatting.percent(f.currentUsedPercent))).")
+                pending.append(PendingWarning(
+                    key: "\(fiveHourKey)-usage", cooldown: cooldown,
+                    title: "\(f.provider.displayName) \(window) usage high",
+                    body: "5h usage is above \(Int(t.fiveHourUsageAbove))% (now \(NumberFormatting.percent(f.currentUsedPercent)))."))
             }
             guard f.status != .limited else { continue }
             if f.windowKind == .fiveHour, let proj = f.projectedUsedAtReset, proj >= t.fiveHourForecastAbove {
-                fire(key: "\(f.provider.rawValue)-5h-forecast", cooldown: cooldown,
-                     title: "\(f.provider.displayName) burn rate high",
-                     body: "At your \(f.basis.shortLabel) pace, projected \(NumberFormatting.percent(proj)) at reset.")
+                pending.append(PendingWarning(
+                    key: "\(fiveHourKey)-forecast", cooldown: cooldown,
+                    title: "\(f.provider.displayName) \(titleScope)burn rate high",
+                    body: "At your \(f.basis.shortLabel) pace, projected \(NumberFormatting.percent(proj)) at reset."))
             }
             if long, let end = f.projectedUsedAtReset, end >= t.weeklyProjectedAbove {
-                fire(key: "\(f.id)-proj", cooldown: cooldown,
-                     title: "\(f.provider.displayName) \(window) pace warning",
-                     body: "Projected finish \(NumberFormatting.percent(end)).")
+                pending.append(PendingWarning(
+                    key: "\(baseKey)-proj", cooldown: cooldown,
+                    title: "\(f.provider.displayName) \(window) pace warning",
+                    body: "Projected finish \(NumberFormatting.percent(end))."))
             }
             if let body = Self.runOutWarning(f, now: now, fiveHourLead: t.timeToLimitUnderMinutes * 60) {
-                let key = long ? "\(f.id)-runout-\(Int(now.timeIntervalSince1970 / 86_400))" : "\(f.id)-ttl"
-                fire(key: key, cooldown: long ? 18 * 3600 : cooldown,
-                     title: "\(f.provider.displayName) \(window) limit forecast", body: body)
+                let key = long ? "\(baseKey)-runout-\(Int(now.timeIntervalSince1970 / 86_400))" : "\(baseKey)-ttl"
+                pending.append(PendingWarning(
+                    key: key, cooldown: long ? 18 * 3600 : cooldown,
+                    title: "\(f.provider.displayName) \(window) limit forecast", body: body))
             }
             if let pace = warning.pace, pace.paceDelta >= t.weeklyPaceAbovePoints {
-                fire(key: "\(f.id)-pace", cooldown: cooldown,
-                     title: "\(f.provider.displayName) above \(window) pace",
-                     body: "You are \(NumberFormatting.signedPoints(pace.paceDelta)) above ideal pace.")
+                pending.append(PendingWarning(
+                    key: "\(baseKey)-pace", cooldown: cooldown,
+                    title: "\(f.provider.displayName) above \(window) pace",
+                    body: "You are \(NumberFormatting.signedPoints(pace.paceDelta)) above ideal pace."))
             }
         }
+        return pending
     }
 
     /// Notification thresholds govern whether to warn, never when the forecast crosses.
@@ -123,20 +147,35 @@ final class NotificationManager {
              title: "Your week in AI usage", body: text)
     }
 
+    struct AntigravityResetReminder {
+        var id: String
+        var label: String
+        var resetAt: Date
+    }
+
     /// Submit one complete plan: a missing window/deadline cancels just its own
     /// request, even if the provider still has another current or remembered quota.
     @MainActor
-    func evaluateResets(forecasts: [ForecastResult], accounts: [RememberedAccount], settings: AppSettings) {
+    func evaluateResets(forecasts: [ForecastResult], accounts: [RememberedAccount], settings: AppSettings,
+                        antigravityResets: [AntigravityResetReminder] = []) {
         guard isAvailable else { return }
         let now = Date()
         var reminders: [ResetReminderScheduler.Reminder] = []
         if !muted(settings, now: now), settings.notifyOnReset {
-            for f in forecasts where settings.enabledProviders.contains(f.provider) {
+            for f in forecasts where settings.enabledProviders.contains(f.provider) && f.provider != .antigravity {
                 guard let reset = f.resetAt else { continue }
                 let window = f.windowKind == .fiveHour ? "5-hour" : f.windowKind.displayName
                 reminders.append(.init(id: "scheduled-\(f.provider.rawValue)-\(f.windowKind.rawValue)-reset",
                                        deadline: reset, title: "\(f.provider.displayName) expected reset is due",
                                        body: "Open ReserveGauge to refresh your \(window) usage."))
+            }
+            if settings.enabledProviders.contains(.antigravity) {
+                for r in antigravityResets {
+                    reminders.append(.init(id: r.id,
+                                           deadline: r.resetAt,
+                                           title: "\(Provider.antigravity.displayName) expected reset is due",
+                                           body: "Open ReserveGauge to refresh your \(r.label) usage."))
+                }
             }
             for account in accounts where settings.enabledProviders.contains(account.provider) {
                 for window in account.windows {

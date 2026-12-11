@@ -57,16 +57,20 @@ enum MenuBarTitleBuilder {
     }
 
     static func status(state: AppState) -> ForecastStatus {
+        let now = Date()
         if state.settings.menuBarDisplayMode == .providerFocus {
             guard let entry = focusedEntry(entries(state), settings: state.settings) else { return .noData }
             return entry.isAntigravityLimited ? .limited : worstForecast([entry])?.status ?? .noData
         }
         let selected = state.settings.menuBarProviders
-        let providers = Set(selected.compactMap(\.forecastProvider))
+        let providers = Set(selected.compactMap(\.forecastProvider).filter { $0 != .antigravity })
         if selected.contains(.antigravity),
            entries(state).contains(where: \.isAntigravityLimited) { return .limited }
-        return state.forecasts.values.filter { providers.contains($0.provider) }
-            .map(\.status).max { $0.severity < $1.severity } ?? .noData
+        var statuses = state.forecasts.values.filter { providers.contains($0.provider) }.map(\.status)
+        if selected.contains(.antigravity) {
+            statuses.append(contentsOf: state.activeAntigravityMenuForecasts(at: now).map(\.status))
+        }
+        return statuses.max { $0.severity < $1.severity } ?? .noData
     }
 
     private static func focusedEntry(_ entries: [Entry], settings: AppSettings) -> Entry? {
@@ -76,23 +80,35 @@ enum MenuBarTitleBuilder {
     private static func entries(_ state: AppState) -> [Entry] {
         let now = Date()
         return state.settings.menuBarProviders.compactMap { item in
+            if item == .antigravity {
+                if case .current = state.antigravityUsage {
+                    let short = state.antigravityUsage.lowestRemaining(in: .fiveHour, now: now)
+                    let long = state.antigravityUsage.lowestRemaining(in: .weekly, now: now)
+                    guard short != nil || long != nil else { return nil }
+                    return Entry(provider: item,
+                                 short: short.map { Reading(window: .fiveHour, usedPercent: (1 - $0) * 100) },
+                                 long: long.map { Reading(window: .sevenDay, usedPercent: (1 - $0) * 100) },
+                                 forecasts: state.activeAntigravityMenuForecasts(at: now))
+                }
+                if state.hasAntigravityReader { return nil }
+            }
             if let provider = item.forecastProvider {
-                let short = state.primaryForecast(provider).flatMap { $0.isInactiveWindow ? nil : $0 }
-                let long = state.longForecast(provider)
+                let short = state.primaryForecast(provider).flatMap {
+                    ($0.isInactiveWindow || (item == .antigravity && $0.status == .noData)) ? nil : $0
+                }
+                let long = state.longForecast(provider).flatMap {
+                    (item == .antigravity && $0.status == .noData) ? nil : $0
+                }
                 guard short != nil || long != nil else { return nil }
+                let entryForecasts = item == .antigravity
+                    ? state.activeAntigravityMenuForecasts(at: now)
+                    : [short, long].compactMap { $0 }
                 return Entry(provider: item,
                              short: short.map { Reading(window: $0.windowKind, usedPercent: $0.currentUsedPercent) },
                              long: long.map { Reading(window: $0.windowKind, usedPercent: $0.currentUsedPercent) },
-                             forecasts: [short, long].compactMap { $0 })
+                             forecasts: entryForecasts)
             }
-            guard item == .antigravity else { return nil }
-            let short = state.antigravityUsage.lowestRemaining(in: .fiveHour, now: now)
-            let long = state.antigravityUsage.lowestRemaining(in: .weekly, now: now)
-            guard short != nil || long != nil else { return nil }
-            return Entry(provider: item,
-                         short: short.map { Reading(window: .fiveHour, usedPercent: (1 - $0) * 100) },
-                         long: long.map { Reading(window: .sevenDay, usedPercent: (1 - $0) * 100) },
-                         forecasts: [])
+            return nil
         }
     }
 

@@ -18,6 +18,7 @@ struct ForecastCheckpoint: Codable, Hashable {
     /// A closed but unscorable checkpoint remains visible as settled so it is
     /// never later mistaken for a pending result after a relaunch.
     var settledAt: Date?
+    var limitId: String? = nil
 
     var isComplete: Bool { actualUsed != nil }
     var isSettled: Bool { settledAt != nil }
@@ -184,6 +185,9 @@ enum ForecastBacktest {
 enum ForecastLedger {
     private static let lock = NSLock()
     private static let url = LocalFileStore.baseDirectory.appendingPathComponent("forecast-ledger.json")
+    // Antigravity checkpoints live in their own file so a downgrade to v1.0.139
+    // keeps strictly decoded Codex/Claude accuracy history intact.
+    private static let antigravityURL = LocalFileStore.baseDirectory.appendingPathComponent("forecast-ledger-antigravity.json")
     private static let retention: TimeInterval = 90 * 86_400
     private static let maxEntries = 480
     private static var entries = load()
@@ -191,6 +195,7 @@ enum ForecastLedger {
     static func record(_ forecast: ForecastResult, observation: UsageSnapshot, now: Date = Date()) {
         let liveSource = (observation.provider == .codex && observation.source == "codex.app-server")
             || (observation.provider == .claude && ["claude.oauth", "claude.statusline"].contains(observation.source))
+            || (observation.provider == .antigravity && observation.source == "antigravity.cli")
         guard let resetAt = forecast.resetAt,
               resetAt > now,
               observation.resetAt == resetAt,
@@ -200,11 +205,12 @@ enum ForecastLedger {
               let projected = forecast.projectedUsedAtReset, projected.isFinite else { return }
         lock.lock(); defer { lock.unlock() }
         let previous = entries
-        settle(provider: forecast.provider, window: forecast.windowKind,
+        settle(provider: forecast.provider, window: forecast.windowKind, limitId: observation.limitId,
                resetAt: resetAt, used: observation.usedPercent, observedAt: observation.timestamp, now: now)
         let horizon = bucket(for: resetAt.timeIntervalSince(now))
         guard !entries.contains(where: {
             $0.provider == forecast.provider && $0.windowKind == forecast.windowKind
+                && (forecast.provider != .antigravity || $0.limitId == observation.limitId)
                 && abs($0.resetAt.timeIntervalSince(resetAt)) <= BurnRateCalculator.resetTimeChangeThreshold
                 && bucket(for: $0.resetAt.timeIntervalSince($0.forecastAt)) == horizon
         }) else {
@@ -215,7 +221,7 @@ enum ForecastLedger {
                                           resetAt: resetAt, forecastAt: now, basis: forecast.basis,
                                           currentUsed: forecast.currentUsedPercent, projectedUsed: projected,
                                           peakUsed: observation.usedPercent, lastObservedAt: observation.timestamp,
-                                          actualUsed: nil, settledAt: nil))
+                                          actualUsed: nil, settledAt: nil, limitId: observation.limitId))
         trim(now: now)
         save()
     }
@@ -229,6 +235,7 @@ enum ForecastLedger {
         lock.lock(); defer { lock.unlock() }
         do {
             try Data("[]".utf8).write(to: url, options: .atomic)
+            try? FileManager.default.removeItem(at: antigravityURL)
             entries = []
             return true
         } catch { return false }
@@ -239,9 +246,15 @@ enum ForecastLedger {
         return entries
     }
 
-    private static func settle(provider: Provider, window: WindowKind, resetAt: Date,
+    static func reload() {
+        lock.lock(); defer { lock.unlock() }
+        entries = load()
+    }
+
+    private static func settle(provider: Provider, window: WindowKind, limitId: String?, resetAt: Date,
                                used: Double, observedAt: Date, now: Date) {
-        for index in entries.indices where entries[index].provider == provider && entries[index].windowKind == window && !entries[index].isSettled {
+        for index in entries.indices where entries[index].provider == provider && entries[index].windowKind == window
+            && (provider != .antigravity || entries[index].limitId == limitId) && !entries[index].isSettled {
             if abs(entries[index].resetAt.timeIntervalSince(resetAt)) <= BurnRateCalculator.resetTimeChangeThreshold {
                 entries[index].peakUsed = max(entries[index].peakUsed, used)
                 entries[index].lastObservedAt = max(entries[index].lastObservedAt ?? observedAt, observedAt)
@@ -271,14 +284,35 @@ enum ForecastLedger {
         if entries.count > maxEntries { entries = Array(entries.suffix(maxEntries)) }
     }
 
+    private struct LossyCheckpoint: Decodable {
+        let value: ForecastCheckpoint?
+        init(from decoder: Decoder) throws { value = try? ForecastCheckpoint(from: decoder) }
+    }
+
     private static func load() -> [ForecastCheckpoint] {
-        guard let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode([ForecastCheckpoint].self, from: data) else { return [] }
-        return decoded
+        func decodeFile(_ fileURL: URL) -> [ForecastCheckpoint] {
+            guard let data = try? Data(contentsOf: fileURL),
+                  let decoded = try? JSONDecoder().decode([LossyCheckpoint].self, from: data) else { return [] }
+            return decoded.compactMap(\.value)
+        }
+        var combined: [ForecastCheckpoint] = []
+        var seen = Set<ForecastCheckpoint>()
+        for checkpoint in decodeFile(url) + decodeFile(antigravityURL) where seen.insert(checkpoint).inserted {
+            combined.append(checkpoint)
+        }
+        return combined
     }
 
     private static func save() {
-        guard let data = try? JSONEncoder().encode(entries) else { return }
-        try? data.write(to: url, options: .atomic)
+        let standard = entries.filter { $0.provider != .antigravity }
+        let antigravity = entries.filter { $0.provider == .antigravity }
+        if let data = try? JSONEncoder().encode(standard) {
+            try? data.write(to: url, options: .atomic)
+        }
+        if antigravity.isEmpty {
+            try? FileManager.default.removeItem(at: antigravityURL)
+        } else if let data = try? JSONEncoder().encode(antigravity) {
+            try? data.write(to: antigravityURL, options: .atomic)
+        }
     }
 }

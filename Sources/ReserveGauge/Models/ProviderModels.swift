@@ -6,9 +6,10 @@ enum Provider: String, Codable, CaseIterable, Identifiable, Hashable {
     case claude
     case grok
     case copilot
+    case antigravity
 
     /// Providers offered to new and existing accounts. Older Copilot readings remain decodable.
-    static let supported: [Provider] = [.codex, .claude, .grok]
+    static let supported: [Provider] = [.codex, .claude, .grok, .antigravity]
 
     var id: String { rawValue }
 
@@ -18,6 +19,7 @@ enum Provider: String, Codable, CaseIterable, Identifiable, Hashable {
         case .claude: return "Claude Code"
         case .grok: return "Grok"
         case .copilot: return "GitHub Copilot"
+        case .antigravity: return "Google Antigravity"
         }
     }
 
@@ -28,6 +30,7 @@ enum Provider: String, Codable, CaseIterable, Identifiable, Hashable {
         case .claude: return "Cl"
         case .grok: return "G"
         case .copilot: return "Co"
+        case .antigravity: return "Ag"
         }
     }
 
@@ -38,6 +41,7 @@ enum Provider: String, Codable, CaseIterable, Identifiable, Hashable {
         case .claude: return "account"
         case .grok: return "credits"
         case .copilot: return "requests"
+        case .antigravity: return "CLI"
         }
     }
 
@@ -48,6 +52,7 @@ enum Provider: String, Codable, CaseIterable, Identifiable, Hashable {
         case .claude: return "Quota syncs from your Claude account (and the terminal status line); usage and cost track continuously from transcripts."
         case .grok: return "Weekly or monthly credits from your grok.com account."
         case .copilot: return "Monthly premium requests from your GitHub Copilot account."
+        case .antigravity: return "Account quota read by the Antigravity CLI."
         }
     }
 }
@@ -220,6 +225,7 @@ enum ScenarioMultipliers {
         case .codex: return codexEffort[effort]
         case .grok: return nil   // no effort levels for Grok credit billing
         case .copilot: return nil   // no effort levels for Copilot premium requests
+        case .antigravity: return nil
         }
     }
 

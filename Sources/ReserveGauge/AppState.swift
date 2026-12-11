@@ -17,10 +17,19 @@ final class AppState: ObservableObject {
                 if settings.showAntigravityUsage && !settings.demoMode {
                     refreshAntigravityUsage(force: true)
                 } else {
+                    antigravityGeneration = UUID()
                     antigravityTask?.cancel()
+                    antigravityTask = nil
                     antigravityReading = AntigravityReading()
                     antigravityCheckedAt = nil
+                    providerHealth.removeValue(forKey: .antigravity)
+                    if oldValue.showAntigravityUsage != settings.showAntigravityUsage {
+                        refresh()
+                    }
                 }
+            } else if oldValue.showAntigravityPartnerModels != settings.showAntigravityPartnerModels
+                        && settings.showAntigravityUsage {
+                refresh()
             }
             if oldValue.demoMode != settings.demoMode
                 || oldValue.enabledProviders.contains(.codex) != settings.enabledProviders.contains(.codex) {
@@ -35,14 +44,68 @@ final class AppState: ObservableObject {
     }
 
     @Published private var antigravityReading = AntigravityReading()
-    var antigravityUsage: AntigravityUsage { antigravityReading.usage }
+    var antigravityUsage: AntigravityUsage {
+        if settings.demoMode && settings.enabledProviders.contains(.antigravity) {
+            let fiveKey = AntigravityUsage.BucketKey(groupName: "Gemini Models", window: .fiveHour)
+            let weekKey = AntigravityUsage.BucketKey(groupName: "Gemini Models", window: .weekly)
+            var five = snapshotIndex.antigravityLatestByKey[fiveKey]
+            var week = snapshotIndex.antigravityLatestByKey[weekKey]
+            if five == nil && week == nil {
+                for s in DemoProvider.history(for: .antigravity, now: Date()) {
+                    if s.windowKind == .fiveHour { five = s }
+                    else if s.windowKind == .weekly || s.windowKind == .sevenDay { week = s }
+                }
+            }
+            let buckets: [AntigravityUsage.Bucket] = [
+                five.map { AntigravityUsage.Bucket(window: .fiveHour, remaining: max(0, min(1, $0.remainingPercent / 100)), reset: $0.resetAt) },
+                week.map { AntigravityUsage.Bucket(window: .weekly, remaining: max(0, min(1, $0.remainingPercent / 100)), reset: $0.resetAt) }
+            ].compactMap { $0 }
+            if !buckets.isEmpty {
+                return .current([AntigravityUsage.Group(name: "Gemini Models", buckets: buckets)])
+            }
+        }
+        return antigravityReading.usage
+    }
     var antigravityDashboardUsage: AntigravityUsage {
         antigravityUsage.forDashboard(showPartnerModels: settings.showAntigravityPartnerModels)
     }
+    var hasAntigravityReader: Bool { antigravityReader != nil }
+    private var liveAntigravityGroupKeys: Set<String>? {
+        guard !settings.demoMode, hasAntigravityReader else { return nil }
+        guard case .current(let groups) = antigravityUsage else { return [] }
+        return Set(groups.map { AntigravityUsage.normalizedGroupKey($0.name) })
+    }
+    var hiddenAntigravityPartnerNotice: String? {
+        guard !settings.showAntigravityPartnerModels,
+              case .current(let groups) = antigravityUsage else { return nil }
+        let now = Date()
+        var worstSeverity = 0
+        for group in groups where AntigravityUsage.isPartnerGroupName(group.name) {
+            for bucket in group.buckets where bucket.isCurrent(at: now) {
+                if bucket.remaining == 0 {
+                    worstSeverity = max(worstSeverity, ForecastStatus.limited.severity)
+                } else if let forecast = antigravityForecast(groupName: group.name, window: bucket.window),
+                          forecast.status != .noData,
+                          forecast.status == .limited || forecast.projectedCurve != nil || forecast.burnRatePercentPerHour != nil {
+                    worstSeverity = max(worstSeverity, forecast.status.severity)
+                }
+            }
+        }
+        if worstSeverity >= ForecastStatus.limited.severity {
+            return "Claude & GPT models at limit (hidden in Settings)"
+        }
+        if worstSeverity >= ForecastStatus.risky.severity {
+            return "Claude & GPT models at risk (hidden in Settings)"
+        }
+        return nil
+    }
 
-    @Published private var antigravityTabSelected = false
+    @Published private(set) var antigravityGroupForecasts: [AntigravityUsage.BucketKey: ForecastResult] = [:]
+    @Published private(set) var antigravityGroupPaces: [String?: PaceResult] = [:]
+    @Published private(set) var antigravityGroupCalibrated: [String?: CalibratedProjection] = [:]
     private let antigravityReader: (@Sendable () -> AntigravityUsage)?
     private var antigravityTask: Task<Void, Never>?
+    private var antigravityGeneration = UUID()
     private var antigravityCheckedAt: Date?
 
     // Derived, recomputed on refresh.
@@ -118,13 +181,55 @@ final class AppState: ObservableObject {
     private let metricsDefaults: UserDefaults
     private let metricsReporter: (String, @escaping (Bool) -> Void) -> Void
 
+    fileprivate struct SeriesKey: Hashable {
+        let provider: Provider
+        let windowKind: WindowKind
+    }
+
+    /// Pre-grouped, pre-indexed view of `workingSnapshots` built once off-main
+    /// and reused across unchanged refreshes so `@MainActor` UI accessors
+    /// (`availableSeries`, `series`, `latestSnapshot`, `freshnessLabel`) run in O(1).
+    fileprivate struct SnapshotIndex {
+        var seriesByKey: [SeriesKey: [UsageSnapshot]] = [:]
+        var windowsByProvider: [Provider: [WindowKind]] = [:]
+        var allAvailableSeries: [(Provider, WindowKind)] = []
+        var latestBySeries: [SeriesKey: UsageSnapshot] = [:]
+        var latestByProvider: [Provider: UsageSnapshot] = [:]
+        var antigravitySeriesByKey: [AntigravityUsage.BucketKey: [UsageSnapshot]] = [:]
+        var antigravityLatestByKey: [AntigravityUsage.BucketKey: UsageSnapshot] = [:]
+        var antigravityGroupNames: [String: String] = [:]
+        var antigravityGroupOrder: [String?] = []
+        var antigravityWindowsByGroup: [String?: [WindowKind]] = [:]
+        var latestClaudeLive: UsageSnapshot?
+        var hasClaudeSnapshot: Bool = false
+    }
+
+    fileprivate struct SnapshotComputeCache {
+        var storeVersion: UInt64
+        var enabledProviders: Set<Provider>
+        var accountKeys: [Provider: String]
+        var claudeScopeSince: Date?
+        var hasFutureSnapshots: Bool
+        var hideShort: Bool
+        var snapshots: [UsageSnapshot]
+        var index: SnapshotIndex
+    }
+    private var snapshotComputeCache: SnapshotComputeCache?
+    private var snapshotIndex = SnapshotIndex()
+
     /// The result of one off-main forecast computation.
     struct ForecastBundle {
         var snapshots: [UsageSnapshot]
+        fileprivate var index: SnapshotIndex
+        fileprivate var computeCache: SnapshotComputeCache?
         var observations: [String: UsageSnapshot]
         var forecasts: [String: ForecastResult]
         var paces: [Provider: PaceResult]
         var calibrated: [Provider: CalibratedProjection]
+        var antigravityGroupForecasts: [AntigravityUsage.BucketKey: ForecastResult]
+        var antigravityGroupObservations: [AntigravityUsage.BucketKey: UsageSnapshot]
+        var antigravityGroupPaces: [String?: PaceResult]
+        var antigravityGroupCalibrated: [String?: CalibratedProjection]
         var recommendations: [Recommendation]
         var claudeCurrent: ClaudeEstimator.CurrentSettings?
         var quotaUnavailableReasons: [Provider: String]
@@ -159,6 +264,7 @@ final class AppState: ObservableObject {
                         transcript: usageHistory.latestClaudeContext(), since: ClaudeOAuthUsage.accountScope.since)
                 })
             case .copilot: return CopilotProvider(store: store, quotaStateStore: quotaStateStore)
+            case .antigravity: return AntigravityProvider()
             }
         }
         let metricsConfiguration = URLSessionConfiguration.ephemeral
@@ -378,6 +484,10 @@ final class AppState: ObservableObject {
             return CopilotQuota.token() != nil
                 ? ProviderConnection(connected: true, hint: "")
                 : ProviderConnection(connected: false, hint: "Run `gh auth login`, or install the Copilot CLI.")
+        case .antigravity:
+            return AntigravityUsage.cliPath() != nil
+                ? ProviderConnection(connected: true, hint: "")
+                : ProviderConnection(connected: false, hint: "Install the Antigravity CLI and sign in.")
         }
     }
 
@@ -390,6 +500,7 @@ final class AppState: ObservableObject {
             return
         }
         for provider in settings.enabledProviders {
+            if provider == .antigravity { continue }
             let instance = providerFactory(provider, snapshotStore)
             if instance.isAvailable { pingProviderFound() }
             let generation = UUID()
@@ -405,6 +516,7 @@ final class AppState: ObservableObject {
             liveProviders[provider] = instance
             providerHealth[provider] = instance.health
         }
+        refreshAntigravityUsage()
         refresh()
     }
 
@@ -488,20 +600,53 @@ final class AppState: ObservableObject {
         let now = Date()
         if !force, let checked = antigravityCheckedAt, now.timeIntervalSince(checked) < 300 { return }
         antigravityCheckedAt = now
+        let generation = UUID()
+        antigravityGeneration = generation
+        let store = snapshotStore
+        let queue = computeQueue
+        let trackServices = servicesEnabled
         antigravityTask = Task { [weak self] in
             let usage = await Task.detached(priority: .utility, operation: antigravityReader).value
             guard let self else { return }
-            self.antigravityTask = nil
-            if Task.isCancelled {
-                self.refreshAntigravityUsage(force: true)
-            } else {
-                let reading: AntigravityReading
-                if case .current = usage {
-                    reading = AntigravityReading(usage: usage, fetchedAt: Date())
-                } else {
-                    reading = AntigravityReading(usage: usage)
+            if self.antigravityGeneration == generation { self.antigravityTask = nil }
+            guard !Task.isCancelled, self.antigravityGeneration == generation,
+                  self.settings.showAntigravityUsage, !self.settings.demoMode else { return }
+            let fetchedAt = Date()
+            switch usage {
+            case .current(let groups):
+                let snaps = AntigravityUsage.snapshots(from: groups, at: fetchedAt)
+                if !snaps.isEmpty {
+                    await withCheckedContinuation { continuation in
+                        queue.async {
+                            for snap in snaps {
+                                let prev = store.latest(provider: .antigravity, window: snap.windowKind, limitId: snap.limitId)
+                                let changed = prev.map { !$0.sameContent(as: snap) } ?? true
+                                let stale = prev.map { snap.timestamp.timeIntervalSince($0.timestamp) >= 290 } ?? true
+                                if changed || stale { store.append(snap) }
+                            }
+                            continuation.resume()
+                        }
+                    }
+                    guard !Task.isCancelled, self.antigravityGeneration == generation,
+                          self.settings.showAntigravityUsage, !self.settings.demoMode else { return }
                 }
+                self.providerHealth[.antigravity] = ProviderHealth(
+                    state: .connected, detail: "CLI", lastUpdate: fetchedAt, lastError: nil)
+                let reading = AntigravityReading(usage: usage, fetchedAt: fetchedAt)
                 if self.antigravityReading != reading { self.antigravityReading = reading }
+                if trackServices && !snaps.isEmpty {
+                    self.pingProviderFound()
+                    self.pingFirstLocalRead()
+                }
+                self.refresh()
+            case .unavailable(let message):
+                self.providerHealth[.antigravity] = ProviderHealth(
+                    state: .unavailable, detail: message, lastUpdate: nil, lastError: message)
+                let reading = AntigravityReading(usage: usage)
+                if self.antigravityReading != reading { self.antigravityReading = reading }
+                self.refresh()
+            case .loading:
+                break
             }
         }
     }
@@ -521,18 +666,26 @@ final class AppState: ObservableObject {
         let accountKeys = currentAccountKeys()
         let claudeScopeSince = servicesEnabled ? ClaudeOAuthUsage.accountScope.since : nil
         let providers = sortedEnabledProviders
+        let liveAntigravityGroups = self.liveAntigravityGroupKeys
         let store = snapshotStore
         let history = usageHistory
+        let cachedCompute = snapshotComputeCache
         computeQueue.async { [weak self] in
             let now = Date()
             let bundle = AppState.compute(settings: settings, providers: providers,
-                                          store: store, history: history, now: now, quotaUnavailableReasons: quotaUnavailableReasons, accountKeys: accountKeys, claudeScopeSince: claudeScopeSince)
+                                          store: store, history: history, now: now,
+                                          quotaUnavailableReasons: quotaUnavailableReasons,
+                                          accountKeys: accountKeys, claudeScopeSince: claudeScopeSince,
+                                          liveAntigravityGroups: liveAntigravityGroups,
+                                          computeCache: cachedCompute)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.refreshRunning = false
                 let inputsChanged = self.settings.enabledProviders != settings.enabledProviders
+                    || self.settings.showAntigravityPartnerModels != settings.showAntigravityPartnerModels
                     || self.settings.demoMode != settings.demoMode
                     || self.settings.forecastBasis != settings.forecastBasis
+                    || self.liveAntigravityGroupKeys != liveAntigravityGroups
                     || self.currentQuotaUnavailableReasons() != quotaUnavailableReasons
                     || self.currentAccountKeys() != accountKeys
                     || (self.servicesEnabled ? ClaudeOAuthUsage.accountScope.since : nil) != claudeScopeSince
@@ -558,10 +711,15 @@ final class AppState: ObservableObject {
             ? (liveProviders[.claude] as? ClaudeProvider)?.extraUsage : nil
         if liveClaudeExtraUsage != extra { liveClaudeExtraUsage = extra; changed = true }
         if quotaUnavailableReasons != bundle.quotaUnavailableReasons { quotaUnavailableReasons = bundle.quotaUnavailableReasons; changed = true }
+        snapshotComputeCache = bundle.computeCache
+        snapshotIndex = bundle.index
         if workingSnapshots != bundle.snapshots { workingSnapshots = bundle.snapshots; changed = true }
         if forecasts != bundle.forecasts { forecasts = bundle.forecasts; changed = true }
         if paces != bundle.paces { paces = bundle.paces; changed = true }
         if calibrated != bundle.calibrated { calibrated = bundle.calibrated; changed = true }
+        if antigravityGroupForecasts != bundle.antigravityGroupForecasts { antigravityGroupForecasts = bundle.antigravityGroupForecasts; changed = true }
+        if antigravityGroupPaces != bundle.antigravityGroupPaces { antigravityGroupPaces = bundle.antigravityGroupPaces; changed = true }
+        if antigravityGroupCalibrated != bundle.antigravityGroupCalibrated { antigravityGroupCalibrated = bundle.antigravityGroupCalibrated; changed = true }
         if claudeCurrent != bundle.claudeCurrent { claudeCurrent = bundle.claudeCurrent; changed = true }
         if recommendations != bundle.recommendations { recommendations = bundle.recommendations; changed = true }
         if changed || lastRefresh == nil { lastRefresh = now }
@@ -580,6 +738,10 @@ final class AppState: ObservableObject {
            forecast(.claude, .fiveHour) == nil,
            forecast(.claude, .sevenDay) != nil {
             self.settings.focusedWindow = .sevenDay
+        }
+        if settings.focusedProvider == .antigravity, forecast(.antigravity, settings.focusedWindow) == nil,
+           let available = longForecast(.antigravity) ?? primaryForecast(.antigravity) {
+            self.settings.focusedWindow = available.windowKind
         }
         if settings.focusAuto,
            forecast(settings.focusedProvider, settings.focusedWindow)?.isInactiveWindow == true,
@@ -602,8 +764,13 @@ final class AppState: ObservableObject {
             // Grade only a forecast accepted for display, using the actual
             // reading's timestamp/value, not the time this screen refreshed.
             computeQueue.async {
-                for (id, observation) in bundle.observations {
+                for (id, observation) in bundle.observations where observation.provider != .antigravity {
                     if let forecast = bundle.forecasts[id] {
+                        ForecastLedger.record(forecast, observation: observation, now: now)
+                    }
+                }
+                for (bucketKey, observation) in bundle.antigravityGroupObservations {
+                    if let forecast = bundle.antigravityGroupForecasts[bucketKey] {
                         ForecastLedger.record(forecast, observation: observation, now: now)
                     }
                 }
@@ -611,8 +778,9 @@ final class AppState: ObservableObject {
         }
         // The usage/pace/forecast/budget warnings + weekly recap are opt-out as a group.
         if settings.notifyUsageWarnings && settings.notificationsEnabled && !settings.demoMode {
-            let warnings = bundle.forecasts.values.compactMap { forecast -> NotificationManager.WindowWarning? in
-                guard forecast.provider != .claude || ClaudeOAuthUsage.forecastsReliable,
+            var warnings = bundle.forecasts.values.compactMap { forecast -> NotificationManager.WindowWarning? in
+                guard forecast.provider != .antigravity,
+                      forecast.provider != .claude || ClaudeOAuthUsage.forecastsReliable,
                       let reading = bundle.observations[forecast.id] ?? latestSnapshot(forecast.provider, forecast.windowKind),
                       NotificationManager.eligibleForWarnings(reading, health: providerHealth[forecast.provider], now: now)
                 else { return nil }
@@ -623,12 +791,49 @@ final class AppState: ObservableObject {
                 let pace = scoped || forecast.windowKind == .fiveHour ? nil : bundle.paces[forecast.provider]
                 return .init(forecast: forecast, label: label, pace: pace)
             }
+            if settings.enabledProviders.contains(.antigravity) {
+                let visibleAg = visibleAntigravityGroups
+                for group in visibleAg {
+                    for window in bundle.index.antigravityWindowsByGroup[group.key] ?? [] {
+                        let bucketKey = AntigravityUsage.BucketKey(groupKey: group.key, windowKind: window)
+                        guard let forecast = bundle.antigravityGroupForecasts[bucketKey],
+                              let reading = bundle.antigravityGroupObservations[bucketKey]
+                                  ?? bundle.index.antigravityLatestByKey[bucketKey],
+                              NotificationManager.eligibleForWarnings(reading, health: providerHealth[.antigravity], now: now)
+                        else { continue }
+                        let label = visibleAg.count > 1
+                            ? "\(group.displayName) · \(forecast.windowKind.displayName)"
+                            : forecast.windowKind.displayName
+                        let keyPrefix = "antigravity-\(group.key ?? "default")-\(forecast.windowKind.rawValue)"
+                        let pace = forecast.windowKind == .fiveHour ? nil : bundle.antigravityGroupPaces[group.key]
+                        warnings.append(.init(forecast: forecast, label: label, pace: pace, keyPrefix: keyPrefix))
+                    }
+                }
+            }
             NotificationManager.shared.evaluate(warnings: warnings, settings: settings, now: now)
             NotificationManager.shared.evaluateBudget(claudeExtraUsage, settings: settings)
             NotificationManager.shared.weeklyRecap(text: weeklyRecapText(), settings: settings)
         }
         recordActiveAccounts(forecasts: bundle.forecasts, settings: settings, now: now)
-        NotificationManager.shared.evaluateResets(forecasts: Array(bundle.forecasts.values), accounts: otherAccounts, settings: settings)
+        let visibleAg = visibleAntigravityGroups
+        let agResets: [NotificationManager.AntigravityResetReminder] = settings.enabledProviders.contains(.antigravity) ? visibleAg.flatMap { group -> [NotificationManager.AntigravityResetReminder] in
+            let windows = bundle.index.antigravityWindowsByGroup[group.key] ?? []
+            return windows.compactMap { window in
+                let bucketKey = AntigravityUsage.BucketKey(groupKey: group.key, windowKind: window)
+                guard let forecast = bundle.antigravityGroupForecasts[bucketKey],
+                      let resetAt = forecast.resetAt else { return nil }
+                let winText = window == .fiveHour ? "5-hour" : window.displayName
+                let label = visibleAg.count > 1 ? "\(group.displayName) \(winText)" : winText
+                return NotificationManager.AntigravityResetReminder(
+                    id: "scheduled-antigravity-\(group.key ?? "default")-\(window.rawValue)-reset",
+                    label: label,
+                    resetAt: resetAt
+                )
+            }
+        } : []
+        NotificationManager.shared.evaluateResets(forecasts: Array(bundle.forecasts.values),
+                                                  accounts: otherAccounts, settings: settings,
+                                                  antigravityResets: agResets)
     }
 
     /// Note each enabled provider's currently signed-in account and its reset
@@ -685,8 +890,14 @@ final class AppState: ObservableObject {
     /// thread-safe store/history and value-type settings).
     nonisolated private static func compute(settings: AppSettings, providers: [Provider],
                                             store: SnapshotStore, history: UsageHistory,
-                                            now: Date, quotaUnavailableReasons: [Provider: String], accountKeys: [Provider: String], claudeScopeSince: Date?) -> ForecastBundle {
-        let snaps = workingSnapshots(settings: settings, providers: providers, store: store, history: history, now: now, accountKeys: accountKeys, claudeScopeSince: claudeScopeSince)
+                                            now: Date, quotaUnavailableReasons: [Provider: String],
+                                            accountKeys: [Provider: String], claudeScopeSince: Date?,
+                                            liveAntigravityGroups: Set<String>? = nil,
+                                            computeCache: SnapshotComputeCache?) -> ForecastBundle {
+        let (snaps, index, nextComputeCache) = workingSnapshotsAndIndex(
+            settings: settings, providers: providers, store: store, history: history,
+            now: now, accountKeys: accountKeys, claudeScopeSince: claudeScopeSince,
+            computeCache: computeCache)
         // Bridge meta (effort/thinking) merged with the transcript's current
         // model, which stays fresh on every surface incl. the Desktop app.
         // Skip the real-transcript model lookup in demo mode: it scans the
@@ -704,17 +915,96 @@ final class AppState: ObservableObject {
         var observations: [String: UsageSnapshot] = [:]
         var newPaces: [Provider: PaceResult] = [:]
         var newCalibrated: [Provider: CalibratedProjection] = [:]
+        var newAntigravityForecasts: [AntigravityUsage.BucketKey: ForecastResult] = [:]
+        var newAntigravityObservations: [AntigravityUsage.BucketKey: UsageSnapshot] = [:]
+        var newAntigravityPaces: [String?: PaceResult] = [:]
+        var newAntigravityCalibrated: [String?: CalibratedProjection] = [:]
         var recInputs: [RecommendationEngine.Input] = []
 
         for provider in providers where quotaUnavailableReasons[provider] == nil {
-            let windows = distinctWindows(for: provider, in: snaps)
+            if provider == .antigravity {
+                let showPartner = settings.showAntigravityPartnerModels
+                var bestVisible: [WindowKind: (forecast: ForecastResult, latest: UsageSnapshot?, pace: PaceResult?, calibration: CalibratedProjection?)] = [:]
+                for groupKey in index.antigravityGroupOrder {
+                    if let liveAntigravityGroups, !(groupKey.map { liveAntigravityGroups.contains($0) } ?? false) {
+                        continue
+                    }
+                    let rawName = groupKey.flatMap { index.antigravityGroupNames[$0] } ?? groupKey
+                    let visible = showPartner || !AntigravityUsage.isPartnerGroupName(rawName)
+                    let windows = index.antigravityWindowsByGroup[groupKey] ?? []
+                    for window in windows {
+                        let bucketKey = AntigravityUsage.BucketKey(groupKey: groupKey, windowKind: window)
+                        let series = index.antigravitySeriesByKey[bucketKey] ?? []
+                        let calSuffix = groupKey ?? "default"
+                        let calKey = "antigravity-\(calSuffix)-long"
+                        let selection = ForecastEngine.selection(
+                            provider: .antigravity, window: window, snapshots: series,
+                            basis: settings.forecastBasis, now: now,
+                            allowCalibration: !settings.demoMode,
+                            reliableConfidence: true
+                        ) { anchor, readings, time in
+                            CalibratedForecast.project(provider: .antigravity, longSnapshot: anchor,
+                                                       history: history, quotaSnapshots: readings, effortScale: 1.0,
+                                                       calibrationFactor: ForecastCalibration.factor(calKey), now: time)
+                        }
+                        let result = selection.forecast
+                        newAntigravityForecasts[bucketKey] = result
+                        let latest = index.antigravityLatestByKey[bucketKey]
+                        if [.sevenDay, .weekly, .monthly].contains(window), let latest {
+                            newAntigravityObservations[bucketKey] = latest
+                        }
+                        var groupPace: PaceResult?
+                        if [.sevenDay, .weekly, .monthly].contains(window), let latest {
+                            let p = PaceCalculator.pace(snapshot: latest, now: now)
+                            newAntigravityPaces[groupKey] = p
+                            groupPace = p
+                        }
+                        if let cp = selection.calibration, let anchor = selection.anchor {
+                            newAntigravityCalibrated[groupKey] = cp
+                            if cp.quotaEvidenceStart == nil {
+                                ForecastCalibration.observe(key: calKey, resetAt: anchor.resetAt,
+                                                            currentUsed: anchor.usedPercent, predictedFinalUsed: cp.projectedUsedAtReset)
+                            } else {
+                                ForecastCalibration.discardTracking(calKey)
+                            }
+                        }
+                        guard visible else { continue }
+                        let replace = bestVisible[window].map { isMoreUrgent(result, than: $0.forecast) } ?? true
+                        if replace {
+                            bestVisible[window] = (result, latest, groupPace, selection.calibration)
+                        }
+                    }
+                }
+                for (window, best) in bestVisible {
+                    newForecasts[best.forecast.id] = best.forecast
+                    if [.sevenDay, .weekly, .monthly].contains(window), let latest = best.latest {
+                        observations[best.forecast.id] = latest
+                    }
+                }
+                let longBest = bestVisible[.sevenDay] ?? bestVisible[.weekly] ?? bestVisible[.monthly]
+                if let pace = longBest?.pace { newPaces[.antigravity] = pace }
+                if let cp = longBest?.calibration { newCalibrated[.antigravity] = cp }
+                if !bestVisible.isEmpty {
+                    recInputs.append(.init(
+                        provider: .antigravity,
+                        fiveHour: bestVisible[.fiveHour]?.forecast,
+                        longWindow: longBest?.forecast,
+                        pace: longBest?.pace,
+                        snapshot: bestVisible[.fiveHour]?.latest
+                    ))
+                }
+                continue
+            }
+
+            let windows = index.windowsByProvider[provider] ?? []
             var fiveHour: ForecastResult?
             var longWindow: ForecastResult?
             var pace: PaceResult?
             var latestSnap: UsageSnapshot?
 
             for window in windows {
-                let series = snaps.filter { $0.provider == provider && $0.windowKind == window }
+                let seriesKey = SeriesKey(provider: provider, windowKind: window)
+                let series = index.seriesByKey[seriesKey] ?? []
                 let scopedAlongsideAggregate = window == .weekly && windows.contains(.sevenDay)
                 let calKey = "\(provider.rawValue)-long"
                 let selection = ForecastEngine.selection(
@@ -731,7 +1021,7 @@ final class AppState: ObservableObject {
                 }
                 let result = selection.forecast
                 newForecasts[result.id] = result
-                let latest = series.max(by: { $0.timestamp < $1.timestamp })
+                let latest = index.latestBySeries[seriesKey]
                 if window == .fiveHour { fiveHour = result; latestSnap = latest }
                 if [.sevenDay, .weekly, .monthly].contains(window) {
                     if let latest { observations[result.id] = latest }
@@ -761,12 +1051,32 @@ final class AppState: ObservableObject {
 
         return ForecastBundle(
             snapshots: snaps,
+            index: index,
+            computeCache: nextComputeCache,
             observations: observations,
             forecasts: newForecasts,
             paces: newPaces,
             calibrated: newCalibrated,
+            antigravityGroupForecasts: newAntigravityForecasts,
+            antigravityGroupObservations: newAntigravityObservations,
+            antigravityGroupPaces: newAntigravityPaces,
+            antigravityGroupCalibrated: newAntigravityCalibrated,
             recommendations: RecommendationEngine.recommendations(for: recInputs),
             claudeCurrent: claudeCurrent, quotaUnavailableReasons: quotaUnavailableReasons)
+    }
+
+    nonisolated private static func isMoreUrgent(_ lhs: ForecastResult, than rhs: ForecastResult) -> Bool {
+        if lhs.status.severity != rhs.status.severity { return lhs.status.severity > rhs.status.severity }
+        switch (lhs.runOutAt, rhs.runOutAt) {
+        case let (l?, r?): if l != r { return l < r }
+        case (_?, nil): return true
+        case (nil, _?): return false
+        case (nil, nil): break
+        }
+        let lProj = lhs.projectedUsedAtReset ?? lhs.currentUsedPercent
+        let rProj = rhs.projectedUsedAtReset ?? rhs.currentUsedPercent
+        if lProj != rProj { return lProj > rProj }
+        return lhs.currentUsedPercent > rhs.currentUsedPercent
     }
 
     /// Ratio of the user's CURRENT effort multiplier to the effort the recent
@@ -808,35 +1118,210 @@ final class AppState: ObservableObject {
         return parts.joined(separator: ". ")
     }
 
-    nonisolated private static func workingSnapshots(settings: AppSettings, providers: [Provider],
-                                                     store: SnapshotStore, history: UsageHistory,
-                                                     now: Date, accountKeys: [Provider: String], claudeScopeSince: Date?) -> [UsageSnapshot] {
+    nonisolated private static func workingSnapshotsAndIndex(
+        settings: AppSettings, providers: [Provider],
+        store: SnapshotStore, history: UsageHistory,
+        now: Date, accountKeys: [Provider: String], claudeScopeSince: Date?,
+        computeCache: SnapshotComputeCache?
+    ) -> (snapshots: [UsageSnapshot], index: SnapshotIndex, computeCache: SnapshotComputeCache?) {
         if settings.demoMode {
-            return providers.flatMap { DemoProvider.history(for: $0, now: now) }
+            let demo = providers.flatMap { DemoProvider.history(for: $0, now: now) }
+            return (demo, buildSnapshotIndex(from: demo), nil)
         }
-        var stored = store.all().filter {
-            settings.enabledProviders.contains($0.provider) && $0.timestamp <= now
-                && $0.belongsToAccount(accountKeys[$0.provider], unattributedSince: claudeScopeSince)
-                && !($0.provider == .codex && $0.source == "codex.app-server"
-                     && $0.limitId != nil && $0.limitId != "codex")
-        }
-        if let account = accountKeys[.codex],
-           UsageSnapshot.latestCodexFiveHourEvidence(in: stored, accountKey: account)?.codexHasFiveHourLimit == false {
-            stored.removeAll { $0.provider == .codex && $0.windowKind == .fiveHour }
-        }
-        guard settings.enabledProviders.contains(.claude) else { return stored }
-        let hideShort = accountKeys[.claude].map { account in
-            let oauth = stored.filter { $0.provider == .claude && $0.accountKey == account && $0.source == ClaudeOAuthUsage.source }
-            guard let latest = oauth.lazy.filter({ $0.windowKind == .sevenDay }).max(by: { $0.timestamp < $1.timestamp }),
-                  latest.claudeFiveHourLimitAbsent == true else { return false }
-            return !oauth.contains {
-                $0.timestamp >= latest.timestamp && ($0.windowKind == .fiveHour
-                    || ($0.windowKind == .sevenDay && $0.claudeFiveHourLimitAbsent != true))
+        let (all, version) = store.allWithVersion()
+        let visible: [UsageSnapshot]
+        let visibleIndex: SnapshotIndex
+        let hideShort: Bool
+        let nextCache: SnapshotComputeCache
+        if let cached = computeCache,
+           cached.storeVersion == version,
+           cached.enabledProviders == settings.enabledProviders,
+           cached.accountKeys == accountKeys,
+           cached.claudeScopeSince == claudeScopeSince,
+           !cached.hasFutureSnapshots {
+            visible = cached.snapshots
+            visibleIndex = cached.index
+            hideShort = cached.hideShort
+            nextCache = cached
+        } else {
+            var hasFuture = false
+            var allPass = true
+            for s in all {
+                if s.timestamp > now {
+                    hasFuture = true
+                    allPass = false
+                    break
+                }
+                let ok = settings.enabledProviders.contains(s.provider)
+                    && s.belongsToAccount(accountKeys[s.provider], unattributedSince: claudeScopeSince)
+                    && !(s.provider == .codex && s.source == "codex.app-server"
+                         && s.limitId != nil && s.limitId != "codex")
+                if !ok { allPass = false }
             }
-        } ?? false
-        let visible = hideShort ? stored.filter { $0.provider != .claude || $0.windowKind != .fiveHour } : stored
-        guard ClaudeEstimator.useAccountScope(key: accountKeys[.claude], since: claudeScopeSince) else { return visible }
-        return augmentClaude(visible, history: history, now: now, hideShort: hideShort)
+            if !hasFuture && !allPass {
+                hasFuture = all.contains { $0.timestamp > now }
+            }
+            var stored = allPass ? all : all.filter {
+                settings.enabledProviders.contains($0.provider) && $0.timestamp <= now
+                    && $0.belongsToAccount(accountKeys[$0.provider], unattributedSince: claudeScopeSince)
+                    && !($0.provider == .codex && $0.source == "codex.app-server"
+                         && $0.limitId != nil && $0.limitId != "codex")
+            }
+            if let account = accountKeys[.codex],
+               UsageSnapshot.latestCodexFiveHourEvidence(in: stored, accountKey: account)?.codexHasFiveHourLimit == false {
+                stored.removeAll { $0.provider == .codex && $0.windowKind == .fiveHour }
+            }
+            if settings.enabledProviders.contains(.claude) {
+                hideShort = accountKeys[.claude].map { account in
+                    let oauth = stored.filter { $0.provider == .claude && $0.accountKey == account && $0.source == ClaudeOAuthUsage.source }
+                    guard let latest = oauth.lazy.filter({ $0.windowKind == .sevenDay }).max(by: { $0.timestamp < $1.timestamp }),
+                          latest.claudeFiveHourLimitAbsent == true else { return false }
+                    return !oauth.contains {
+                        $0.timestamp >= latest.timestamp && ($0.windowKind == .fiveHour
+                            || ($0.windowKind == .sevenDay && $0.claudeFiveHourLimitAbsent != true))
+                    }
+                } ?? false
+                visible = hideShort ? stored.filter { $0.provider != .claude || $0.windowKind != .fiveHour } : stored
+            } else {
+                hideShort = false
+                visible = stored
+            }
+            visibleIndex = buildSnapshotIndex(from: visible)
+            nextCache = SnapshotComputeCache(
+                storeVersion: version,
+                enabledProviders: settings.enabledProviders,
+                accountKeys: accountKeys,
+                claudeScopeSince: claudeScopeSince,
+                hasFutureSnapshots: hasFuture,
+                hideShort: hideShort,
+                snapshots: visible,
+                index: visibleIndex
+            )
+        }
+        guard settings.enabledProviders.contains(.claude),
+              ClaudeEstimator.useAccountScope(key: accountKeys[.claude], since: claudeScopeSince) else {
+            return (visible, visibleIndex, nextCache)
+        }
+        let augmented = augmentClaude(visible, history: history, now: now, hideShort: hideShort)
+        let finalIndex = augmented.count == visible.count ? visibleIndex : buildSnapshotIndex(from: augmented)
+        return (augmented, finalIndex, nextCache)
+    }
+
+    nonisolated private static func buildSnapshotIndex(from snaps: [UsageSnapshot]) -> SnapshotIndex {
+        var rawSeriesByKey: [SeriesKey: [UsageSnapshot]] = [:]
+        var rawWindowsByProvider: [Provider: [WindowKind]] = [:]
+        var availableOrder: [(Provider, WindowKind)] = []
+        var latestBySeries: [SeriesKey: UsageSnapshot] = [:]
+        var latestByProvider: [Provider: UsageSnapshot] = [:]
+        var rawAntigravitySeries: [AntigravityUsage.BucketKey: [UsageSnapshot]] = [:]
+        var antigravityLatestByKey: [AntigravityUsage.BucketKey: UsageSnapshot] = [:]
+        var antigravityGroupNames: [String: String] = [:]
+        var antigravityGroupOrder: [String?] = []
+        var antigravityGroupSeen = Set<String?>()
+        var antigravityWindowsByGroup: [String?: [WindowKind]] = [:]
+        var latestClaudeLive: UsageSnapshot?
+        var hasClaude = false
+
+        for s in snaps {
+            let key = SeriesKey(provider: s.provider, windowKind: s.windowKind)
+            if rawSeriesByKey[key] == nil {
+                rawWindowsByProvider[s.provider, default: []].append(s.windowKind)
+                availableOrder.append((s.provider, s.windowKind))
+            }
+            rawSeriesByKey[key, default: []].append(s)
+
+            // Match `.max { $0.timestamp < $1.timestamp }` (first max wins ties).
+            if let cur = latestBySeries[key] {
+                if s.timestamp > cur.timestamp { latestBySeries[key] = s }
+            } else {
+                latestBySeries[key] = s
+            }
+            if let cur = latestByProvider[s.provider] {
+                if s.timestamp > cur.timestamp { latestByProvider[s.provider] = s }
+            } else {
+                latestByProvider[s.provider] = s
+            }
+            if s.provider == .antigravity {
+                let groupKey = AntigravityUsage.groupKey(for: s)
+                if antigravityGroupSeen.insert(groupKey).inserted {
+                    antigravityGroupOrder.append(groupKey)
+                }
+                if let groupKey, let rawName = s.limitName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !rawName.isEmpty, antigravityGroupNames[groupKey] == nil {
+                    antigravityGroupNames[groupKey] = rawName
+                }
+                let bucketKey = AntigravityUsage.BucketKey(groupKey: groupKey, windowKind: s.windowKind)
+                if rawAntigravitySeries[bucketKey] == nil {
+                    antigravityWindowsByGroup[groupKey, default: []].append(s.windowKind)
+                }
+                rawAntigravitySeries[bucketKey, default: []].append(s)
+                if let cur = antigravityLatestByKey[bucketKey] {
+                    if s.timestamp > cur.timestamp { antigravityLatestByKey[bucketKey] = s }
+                } else {
+                    antigravityLatestByKey[bucketKey] = s
+                }
+            } else if s.provider == .claude {
+                hasClaude = true
+                if ClaudeEstimator.liveSources.contains(s.source) {
+                    if let cur = latestClaudeLive {
+                        if s.timestamp > cur.timestamp { latestClaudeLive = s }
+                    } else {
+                        latestClaudeLive = s
+                    }
+                }
+            }
+        }
+
+        func sortedSeriesMap<K: Hashable>(_ raw: [K: [UsageSnapshot]]) -> [K: [UsageSnapshot]] {
+            var out: [K: [UsageSnapshot]] = [:]
+            out.reserveCapacity(raw.count)
+            for (key, series) in raw {
+                var alreadySorted = true
+                if series.count > 1 {
+                    for i in 1..<series.count where series[i].timestamp < series[i - 1].timestamp {
+                        alreadySorted = false
+                        break
+                    }
+                }
+                out[key] = alreadySorted ? series : series.sorted { $0.timestamp < $1.timestamp }
+            }
+            return out
+        }
+
+        let sortedSeriesByKey = sortedSeriesMap(rawSeriesByKey)
+        let sortedAntigravitySeries = sortedSeriesMap(rawAntigravitySeries)
+        for (groupKey, windows) in antigravityWindowsByGroup {
+            antigravityWindowsByGroup[groupKey] = windows.sorted { order($0) < order($1) }
+        }
+
+        // Grok reports one window; keep only its latest window kind.
+        let grokWindow = latestByProvider[.grok]?.windowKind
+        var windowsByProvider: [Provider: [WindowKind]] = [:]
+        for (provider, windows) in rawWindowsByProvider {
+            if provider == .grok, let grokWindow {
+                windowsByProvider[provider] = [grokWindow]
+            } else {
+                windowsByProvider[provider] = windows.sorted { order($0) < order($1) }
+            }
+        }
+
+        let filteredOrder = availableOrder.filter { $0.0 != .grok || $0.1 == grokWindow }
+        let allAvailableSeries = filteredOrder.sorted { order($0.1) < order($1.1) }
+
+        return SnapshotIndex(
+            seriesByKey: sortedSeriesByKey,
+            windowsByProvider: windowsByProvider,
+            allAvailableSeries: allAvailableSeries,
+            latestBySeries: latestBySeries,
+            latestByProvider: latestByProvider,
+            antigravitySeriesByKey: sortedAntigravitySeries,
+            antigravityLatestByKey: antigravityLatestByKey,
+            antigravityGroupNames: antigravityGroupNames,
+            antigravityGroupOrder: antigravityGroupOrder,
+            antigravityWindowsByGroup: antigravityWindowsByGroup,
+            latestClaudeLive: latestClaudeLive,
+            hasClaudeSnapshot: hasClaude
+        )
     }
 
     /// Prefer live Claude readings (status line OR OAuth); fall back to
@@ -858,21 +1343,6 @@ final class AppState: ObservableObject {
         return result
     }
 
-    nonisolated private static func distinctWindows(for provider: Provider, in snaps: [UsageSnapshot]) -> [WindowKind] {
-        var seen: [WindowKind] = []
-        for s in snaps where s.provider == provider {
-            if !seen.contains(s.windowKind) { seen.append(s.windowKind) }
-        }
-        // Grok reports one window. Older rows of another kind stay in history but
-        // must not sit beside it as a second, stale quota.
-        if provider == .grok,
-           let latest = snaps.filter({ $0.provider == .grok }).max(by: { $0.timestamp < $1.timestamp }) {
-            return [latest.windowKind]
-        }
-        // Stable order: 5h first, then long windows.
-        return seen.sorted { lhs, rhs in order(lhs) < order(rhs) }
-    }
-
     nonisolated private static func order(_ w: WindowKind) -> Int {
         switch w {
         case .fiveHour: return 0
@@ -888,6 +1358,10 @@ final class AppState: ObservableObject {
 
     // MARK: - Accessors for the UI
 
+    /// Current forecast for `(provider, window)`. For `.antigravity`, reflects
+    /// the binding (most urgent visible) model group; use
+    /// `antigravityForecast(groupKey:window:)` or `series(_:_:)` when reading a
+    /// pinned group chart.
     func forecast(_ provider: Provider, _ window: WindowKind) -> ForecastResult? {
         forecasts["\(provider.rawValue)-\(window.rawValue)"]
     }
@@ -903,9 +1377,12 @@ final class AppState: ObservableObject {
     }
 
     func latestSnapshot(_ provider: Provider, _ window: WindowKind) -> UsageSnapshot? {
-        workingSnapshots
-            .filter { $0.provider == provider && $0.windowKind == window }
-            .max { $0.timestamp < $1.timestamp }
+        if provider == .antigravity {
+            let groupKey = activeAntigravityGroupKey(for: window)
+            return snapshotIndex.antigravityLatestByKey[AntigravityUsage.BucketKey(groupKey: groupKey, windowKind: window)]
+                ?? snapshotIndex.latestBySeries[SeriesKey(provider: provider, windowKind: window)]
+        }
+        return snapshotIndex.latestBySeries[SeriesKey(provider: provider, windowKind: window)]
     }
 
     func scenarios(_ provider: Provider, window: WindowKind = .fiveHour) -> [ScenarioResult] {
@@ -918,9 +1395,91 @@ final class AppState: ObservableObject {
     }
 
     func series(_ provider: Provider, _ window: WindowKind) -> [UsageSnapshot] {
-        workingSnapshots
-            .filter { $0.provider == provider && $0.windowKind == window }
-            .sorted { $0.timestamp < $1.timestamp }
+        if provider == .antigravity {
+            let groupKey = activeAntigravityGroupKey(for: window)
+            return antigravitySeries(groupKey: groupKey, window: window)
+        }
+        return snapshotIndex.seriesByKey[SeriesKey(provider: provider, windowKind: window)] ?? []
+    }
+
+    var visibleAntigravityGroups: [(key: String?, displayName: String)] {
+        let showPartner = settings.showAntigravityPartnerModels
+        let liveKeys = liveAntigravityGroupKeys
+        let ordered = snapshotIndex.antigravityGroupOrder.compactMap { groupKey -> (key: String?, displayName: String)? in
+            let rawName = groupKey.flatMap { snapshotIndex.antigravityGroupNames[$0] } ?? groupKey
+            guard showPartner || !AntigravityUsage.isPartnerGroupName(rawName) else { return nil }
+            let display = rawName.map(AntigravityUsage.displayGroupName) ?? Provider.antigravity.displayName
+            return (key: groupKey, displayName: display)
+        }
+        if let liveKeys {
+            return ordered.filter { item in item.key.map { liveKeys.contains($0) } ?? false }
+        }
+        return ordered
+    }
+
+    func antigravityWindows(for groupKey: String?) -> [WindowKind] {
+        snapshotIndex.antigravityWindowsByGroup[groupKey] ?? []
+    }
+
+    func mostUrgentAntigravityGroupKey(for window: WindowKind, visibleOnly: Bool = true) -> String? {
+        let groups = visibleOnly
+            ? visibleAntigravityGroups.map(\.key)
+            : snapshotIndex.antigravityGroupOrder
+        var best: (key: String?, forecast: ForecastResult)?
+        for groupKey in groups {
+            guard let f = antigravityGroupForecasts[AntigravityUsage.BucketKey(groupKey: groupKey, windowKind: window)] else { continue }
+            if best.map({ Self.isMoreUrgent(f, than: $0.forecast) }) ?? true {
+                best = (groupKey, f)
+            }
+        }
+        return best?.key ?? groups.first ?? nil
+    }
+
+    func activeAntigravityGroupKey(for window: WindowKind) -> String? {
+        let visible = visibleAntigravityGroups
+        if !settings.focusAuto, let pinned = settings.focusedAntigravityGroup,
+           visible.contains(where: { $0.key == pinned }),
+           antigravityGroupForecasts[AntigravityUsage.BucketKey(groupKey: pinned, windowKind: window)] != nil {
+            return pinned
+        }
+        return mostUrgentAntigravityGroupKey(for: window, visibleOnly: true) ?? visible.first?.key
+    }
+
+    func antigravityForecast(groupKey: String?, window: WindowKind) -> ForecastResult? {
+        antigravityGroupForecasts[AntigravityUsage.BucketKey(groupKey: groupKey, windowKind: window)]
+    }
+
+    func antigravityForecast(groupName: String, window: AntigravityUsage.Bucket.Window) -> ForecastResult? {
+        antigravityGroupForecasts[AntigravityUsage.BucketKey(groupName: groupName, window: window)]
+    }
+
+    func antigravitySeries(groupKey: String?, window: WindowKind) -> [UsageSnapshot] {
+        snapshotIndex.antigravitySeriesByKey[AntigravityUsage.BucketKey(groupKey: groupKey, windowKind: window)] ?? []
+    }
+
+    func antigravityPace(groupKey: String?) -> PaceResult? {
+        antigravityGroupPaces[groupKey]
+    }
+
+    var antigravityAllForecasts: [ForecastResult] {
+        Array(antigravityGroupForecasts.values)
+    }
+
+    func activeAntigravityMenuForecasts(at now: Date = Date()) -> [ForecastResult] {
+        if settings.demoMode {
+            return antigravityGroupForecasts.values.filter { $0.status != .noData }
+        }
+        if case .current(let groups) = antigravityUsage {
+            return groups.flatMap { group in
+                group.buckets.compactMap { bucket -> ForecastResult? in
+                    guard bucket.isCurrent(at: now) else { return nil }
+                    let key = AntigravityUsage.BucketKey(groupName: group.name, window: bucket.window)
+                    guard let forecast = antigravityGroupForecasts[key], forecast.status != .noData else { return nil }
+                    return forecast
+                }
+            }
+        }
+        return hasAntigravityReader ? [] : antigravityGroupForecasts.values.filter { $0.status != .noData }
     }
 
     var globalStatus: ForecastStatus {
@@ -932,20 +1491,10 @@ final class AppState: ObservableObject {
         settings.dashboardProviders.compactMap(\.forecastProvider)
     }
 
-    var showsAntigravityDetails: Bool {
-        settings.dashboardProviders.contains(.antigravity)
-            && (antigravityTabSelected || dashboardForecastProviders.isEmpty)
-    }
-
-    func selectAntigravityTab() {
-        guard settings.dashboardProviders.contains(.antigravity) else { return }
-        antigravityTabSelected = true
-    }
-
     /// Resolve the visible focus without overwriting a manual choice hidden by Display settings.
     var dashboardForecastFocus: (provider: Provider, window: WindowKind)? {
         let providers = dashboardForecastProviders
-        guard !showsAntigravityDetails, let first = providers.first else { return nil }
+        guard let first = providers.first else { return nil }
         let series = availableSeries
         let chosen = settings.focusedProvider
         if !providers.contains(chosen), settings.focusAuto, let urgent = mostUrgentSeries() {
@@ -978,15 +1527,16 @@ final class AppState: ObservableObject {
     /// Quota windows offered by the dashboard's focus picker.
     var availableSeries: [(Provider, WindowKind)] {
         let visible = Set(dashboardForecastProviders)
-        var seen = Set<String>()
-        var out: [(Provider, WindowKind)] = []
-        let grok = AppState.distinctWindows(for: .grok, in: workingSnapshots)
-        for s in workingSnapshots.sorted(by: { AppState.order($0.windowKind) < AppState.order($1.windowKind) })
-        where visible.contains(s.provider) && (s.provider != .grok || grok.contains(s.windowKind)) {
-            let key = "\(s.provider.rawValue)-\(s.windowKind.rawValue)"
-            if seen.insert(key).inserted { out.append((s.provider, s.windowKind)) }
+        return snapshotIndex.allAvailableSeries.filter { pair in
+            guard visible.contains(pair.0) else { return false }
+            if pair.0 == .antigravity {
+                return visibleAntigravityGroups.contains {
+                    antigravityForecast(groupKey: $0.key, window: pair.1) != nil
+                        || !antigravitySeries(groupKey: $0.key, window: pair.1).isEmpty
+                }
+            }
+            return true
         }
-        return out
     }
 
     // MARK: - Mutations
@@ -1027,11 +1577,34 @@ final class AppState: ObservableObject {
     /// Switch the dashboard's focused provider and use its actual quota window.
     func setFocusedProvider(_ p: Provider) {
         guard dashboardForecastProviders.contains(p) else { return }
-        antigravityTabSelected = false
         var updated = settings
         updated.focusAuto = false
         updated.focusedProvider = p
         updated.focusedWindow = preferredForecastWindow(availableSeries.filter { $0.0 == p }.map { $0.1 })
+        if p == .antigravity {
+            let visible = visibleAntigravityGroups
+            if updated.focusedAntigravityGroup == nil
+                || !visible.contains(where: { $0.key == updated.focusedAntigravityGroup }) {
+                updated.focusedAntigravityGroup = mostUrgentAntigravityGroupKey(for: updated.focusedWindow, visibleOnly: true)
+                    ?? visible.first?.key
+            }
+        }
+        settings = updated
+    }
+
+    func setFocusedAntigravityGroup(_ groupKey: String?, window: WindowKind? = nil) {
+        guard dashboardForecastProviders.contains(.antigravity) else { return }
+        var updated = settings
+        updated.focusAuto = false
+        updated.focusedProvider = .antigravity
+        let windows = antigravityWindows(for: groupKey)
+        if let window, windows.contains(window) {
+            updated.focusedWindow = window
+        } else if !windows.contains(updated.focusedWindow) {
+            updated.focusedWindow = windows.first { $0 == .sevenDay || $0 == .weekly }
+                ?? windows.first ?? updated.focusedWindow
+        }
+        updated.focusedAntigravityGroup = groupKey
         settings = updated
     }
 
@@ -1078,6 +1651,10 @@ final class AppState: ObservableObject {
     func resetLocalHistory() -> Bool {
         guard !settings.demoMode else { return false }
         liveProviders.values.forEach { $0.prepareForHistoryReset() }
+        antigravityGeneration = UUID()
+        antigravityTask?.cancel()
+        antigravityTask = nil
+        antigravityCheckedAt = nil
         // Drain earlier computation before clearing the derived stores, and discard
         // any result already queued for publication by that computation.
         if refreshRunning { refreshPending = true }
@@ -1089,6 +1666,7 @@ final class AppState: ObservableObject {
         }
         if cleared { otherAccounts = [] }
         liveProviders.values.forEach { $0.refreshAfterHistoryReset() }
+        if settings.showAntigravityUsage { refreshAntigravityUsage(force: true) }
         refresh()
         return cleared
     }
@@ -1267,6 +1845,7 @@ final class AppState: ObservableObject {
     }
 
     func antigravityFreshnessLabel(at now: Date = Date()) -> String {
+        if settings.demoMode { return "demo" }
         switch antigravityDashboardUsage {
         case .loading: return "checking"
         case .unavailable: return "unavailable"
@@ -1288,14 +1867,16 @@ final class AppState: ObservableObject {
         let erroring = providerHealth[provider]?.state == .error
 
         if provider != .claude {
-            guard let latest = workingSnapshots
-                .filter({ $0.provider == provider })
-                .max(by: { $0.timestamp < $1.timestamp }) else { return nil }
+            guard let latest = snapshotIndex.latestByProvider[provider] else { return nil }
             let age = Date().timeIntervalSince(latest.timestamp)
             let ago = "as of \(TimeFormatting.countdown(age)) ago"
             if erroring { return "stale · \(ago)" }
-            // Codex polls every minute; Grok and Copilot every 30 minutes.
-            let liveWindow: TimeInterval = provider == .codex ? 120 : 35 * 60
+            // Codex polls every minute; Antigravity every 5 minutes; Grok and Copilot every 30 minutes.
+            let liveWindow: TimeInterval = switch provider {
+            case .codex: 120
+            case .antigravity: 360
+            default: 35 * 60
+            }
             return age < liveWindow ? "live" : ago
         }
 
@@ -1303,12 +1884,9 @@ final class AppState: ObservableObject {
         // rather than the always-"now" transcript estimate, so an active session
         // reads "live" (not "estimated") and a recent-but-not-this-minute
         // reading reads "synced Xm ago" instead of being thrown away.
-        let live = workingSnapshots
-            .filter { $0.provider == .claude && ClaudeEstimator.liveSources.contains($0.source) }
-            .max { $0.timestamp < $1.timestamp }
-        guard let live else {
+        guard let live = snapshotIndex.latestClaudeLive else {
             // Never received a real reading; pure estimate.
-            return workingSnapshots.contains { $0.provider == .claude } ? "estimated" : nil
+            return snapshotIndex.hasClaudeSnapshot ? "estimated" : nil
         }
         let age = Date().timeIntervalSince(live.timestamp)
         if erroring { return "stale · synced \(TimeFormatting.countdown(age)) ago" }

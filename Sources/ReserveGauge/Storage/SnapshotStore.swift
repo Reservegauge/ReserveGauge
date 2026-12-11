@@ -92,49 +92,61 @@ final class SnapshotStore: @unchecked Sendable {
     private var cachedBytes = 0                 // file bytes already decoded into `cache`
     private var cachedMtime: TimeInterval = 0
     private var cachedFileNumber: UInt64?
+    private var cacheVersion: UInt64 = 0
 
     func all() -> [UsageSnapshot] {
-        queue.sync {
-            guard let lock = acquireLock(LOCK_SH) else { return cache }
-            defer { releaseLock(lock) }
-            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
-            let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-            let size = (attrs?[.size] as? Int) ?? 0
-            let fileNumber = (attrs?[.systemFileNumber] as? NSNumber)?.uint64Value
-            let sameFile = fileNumber != nil && fileNumber == cachedFileNumber
-            if sameFile, size == cachedBytes, mtime == cachedMtime { return cache }
+        queue.sync { allLocked() }
+    }
 
-            // The store is append-only (this app and the bridge both O_APPEND), so
-            // when it has only grown, decode JUST the new tail bytes instead of the
-            // whole file — re-decoding every line on every snapshot write was the
-            // dominant CPU cost. A shrink or atomic replacement (even a larger
-            // one, or one with identical size/mtime) needs a full read.
-            if sameFile, size > cachedBytes, cachedBytes > 0,
-               let fh = try? FileHandle(forReadingFrom: url) {
-                defer { try? fh.close() }
-                guard (try? fh.seek(toOffset: UInt64(cachedBytes))) != nil else { return cache }
-                if let data = try? fh.readToEnd(), let lastNL = data.lastIndex(of: 0x0A) {
-                    let complete = data[...lastNL]   // whole lines only; leave any partial tail
-                    cache.append(contentsOf: JSONLines.decodeLines(UsageSnapshot.self,
-                                                                   from: String(decoding: complete, as: UTF8.self)))
-                    cachedBytes += complete.count
-                }
-                cachedMtime = mtime
-                return cache
-            }
+    /// Return cached snapshots alongside a monotonic version that advances on
+    /// every cache mutation (append, rewrite, prune, compact, removal, reset).
+    func allWithVersion() -> (snapshots: [UsageSnapshot], version: UInt64) {
+        queue.sync { (allLocked(), cacheVersion) }
+    }
 
-            // Cold start, or the file shrank / was rewritten: full decode.
-            guard let data = try? Data(contentsOf: url) else {
-                cache = []; cachedBytes = 0; cachedMtime = mtime; cachedFileNumber = nil; return []
+    private func allLocked() -> [UsageSnapshot] {
+        guard let lock = acquireLock(LOCK_SH) else { return cache }
+        defer { releaseLock(lock) }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs?[.size] as? Int) ?? 0
+        let fileNumber = (attrs?[.systemFileNumber] as? NSNumber)?.uint64Value
+        let sameFile = fileNumber != nil && fileNumber == cachedFileNumber
+        if sameFile, size == cachedBytes, mtime == cachedMtime { return cache }
+
+        // The store is append-only (this app and the bridge both O_APPEND), so
+        // when it has only grown, decode JUST the new tail bytes instead of the
+        // whole file — re-decoding every line on every snapshot write was the
+        // dominant CPU cost. A shrink or atomic replacement (even a larger
+        // one, or one with identical size/mtime) needs a full read.
+        if sameFile, size > cachedBytes, cachedBytes > 0,
+           let fh = try? FileHandle(forReadingFrom: url) {
+            defer { try? fh.close() }
+            guard (try? fh.seek(toOffset: UInt64(cachedBytes))) != nil else { return cache }
+            if let data = try? fh.readToEnd(), let lastNL = data.lastIndex(of: 0x0A) {
+                let complete = data[...lastNL]   // whole lines only; leave any partial tail
+                cache.append(contentsOf: JSONLines.decodeLines(UsageSnapshot.self,
+                                                               from: String(decoding: complete, as: UTF8.self)))
+                cachedBytes += complete.count
+                cacheVersion &+= 1
             }
-            // A concurrent writer may be mid-row (or mid-UTF-8 character).
-            // Advance only through the last newline, exactly like a warm read,
-            // so the next read can recover the entire unfinished record.
-            let complete = data.lastIndex(of: 0x0A).map { data[...$0] } ?? Data()
-            cache = JSONLines.decodeLines(UsageSnapshot.self, from: String(decoding: complete, as: UTF8.self))
-            cachedBytes = complete.count; cachedMtime = mtime; cachedFileNumber = fileNumber
+            cachedMtime = mtime
             return cache
         }
+
+        // Cold start, or the file shrank / was rewritten: full decode.
+        guard let data = try? Data(contentsOf: url) else {
+            if !cache.isEmpty { cacheVersion &+= 1 }
+            cache = []; cachedBytes = 0; cachedMtime = mtime; cachedFileNumber = nil; return []
+        }
+        // A concurrent writer may be mid-row (or mid-UTF-8 character).
+        // Advance only through the last newline, exactly like a warm read,
+        // so the next read can recover the entire unfinished record.
+        let complete = data.lastIndex(of: 0x0A).map { data[...$0] } ?? Data()
+        cache = JSONLines.decodeLines(UsageSnapshot.self, from: String(decoding: complete, as: UTF8.self))
+        cachedBytes = complete.count; cachedMtime = mtime; cachedFileNumber = fileNumber
+        cacheVersion &+= 1
+        return cache
     }
 
     func snapshots(provider: Provider, window: WindowKind) -> [UsageSnapshot] {
@@ -147,11 +159,12 @@ final class SnapshotStore: @unchecked Sendable {
         snapshots(provider: provider, window: window).filter { $0.timestamp >= since }
     }
 
-    func latest(provider: Provider, window: WindowKind) -> UsageSnapshot? {
+    func latest(provider: Provider, window: WindowKind, limitId: String? = nil) -> UsageSnapshot? {
         // Provider polls need only the latest row, not an allocated/sorted copy
         // of the full history. Preserve the last-appended winner for equal times.
         var latest: UsageSnapshot?
-        for snapshot in all() where snapshot.provider == provider && snapshot.windowKind == window {
+        for snapshot in all() where snapshot.provider == provider && snapshot.windowKind == window
+            && (limitId == nil || snapshot.limitId == limitId) {
             if latest.map({ snapshot.timestamp >= $0.timestamp }) ?? true { latest = snapshot }
         }
         return latest
@@ -231,7 +244,9 @@ final class SnapshotStore: @unchecked Sendable {
             var bodyData = Data()
             for row in recent {
                 let s = row.snapshot
-                let key = "\(s.provider.rawValue)-\(s.windowKind.rawValue)"
+                let key = s.provider == .antigravity
+                    ? "\(s.provider.rawValue)-\(s.windowKind.rawValue)-\(s.limitId ?? "")"
+                    : "\(s.provider.rawValue)-\(s.windowKind.rawValue)"
                 var availabilityChanged = false
                 if s.provider == .codex, let account = s.accountKey, let present = s.codexHasFiveHourLimit {
                     availabilityChanged = codexFiveHourByAccount.updateValue(present, forKey: account) != present
@@ -254,6 +269,7 @@ final class SnapshotStore: @unchecked Sendable {
             guard (try? bodyData.write(to: url, options: .atomic)) != nil else { return }
             cache = kept
             cachedBytes = bodyData.count
+            cacheVersion &+= 1
             let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
             cachedMtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
             cachedFileNumber = (attrs?[.systemFileNumber] as? NSNumber)?.uint64Value
@@ -268,6 +284,11 @@ final class SnapshotStore: @unchecked Sendable {
             defer { releaseLock(lock) }
             do {
                 try Data().write(to: url, options: .atomic)
+                cache = []
+                cachedBytes = 0
+                cachedMtime = 0
+                cachedFileNumber = nil
+                cacheVersion &+= 1
                 return true
             } catch {
                 AppLogger.shared.error("Could not reset local history: \(error.localizedDescription)")

@@ -73,7 +73,7 @@ The windows and readings available depend on your provider and plan. Forecasts u
 
 ## Build the Mac app
 
-For a tagged build, pick the `-source` tag for the [Mac release](https://github.com/Reservegauge/ReserveGauge/releases/latest), such as [v1.0.138-source](https://github.com/Reservegauge/ReserveGauge/tree/v1.0.138-source). The build script creates a separate local app.
+For a tagged build, pick the `-source` tag for the [Mac release](https://github.com/Reservegauge/ReserveGauge/releases/latest), such as [v1.0.141-source](https://github.com/Reservegauge/ReserveGauge/tree/v1.0.141-source). The build script creates a separate local app.
 
 Use macOS with Xcode 26 or later selected in `xcode-select`. SwiftPM uses the Sparkle version pinned in `Package.resolved`.
 

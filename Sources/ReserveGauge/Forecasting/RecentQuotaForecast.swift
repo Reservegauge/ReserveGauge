@@ -20,17 +20,33 @@ enum RecentQuotaForecast {
               let reset = current.resetAt, reset > now,
               let duration = current.windowDurationMins, duration >= 6 * 1440 else { return nil }
         let cutoff = now.addingTimeInterval(-14 * 86400)
-        let candidates = (snapshots + [current]).filter {
-            $0.provider == current.provider && $0.windowKind == current.windowKind
-                && $0.sourceConfidence != .low && $0.usedPercent.isFinite
-                && $0.timestamp <= current.timestamp
-                && abs(($0.windowDurationMins ?? 0) - duration) <= 1
-                && sameQuota($0, as: current)
-        }.sorted { $0.timestamp < $1.timestamp }
-        // Merge duplicate observations so transport frequency cannot alter the estimate.
-        let readings = Dictionary(grouping: candidates, by: \.timestamp).values.compactMap {
-            $0.max { $0.usedPercent < $1.usedPercent }
-        }.sorted { $0.timestamp < $1.timestamp }
+        var candidates: [UsageSnapshot] = []
+        candidates.reserveCapacity(snapshots.count + 1)
+        var sortedByTs = true
+        var prevTs = Date.distantPast
+        func consider(_ s: UsageSnapshot) {
+            guard s.provider == current.provider && s.windowKind == current.windowKind
+                && s.sourceConfidence != .low && s.usedPercent.isFinite
+                && s.timestamp <= current.timestamp
+                && abs((s.windowDurationMins ?? 0) - duration) <= 1
+                && sameQuota(s, as: current) else { return }
+            if s.timestamp < prevTs { sortedByTs = false }
+            prevTs = s.timestamp
+            candidates.append(s)
+        }
+        for s in snapshots { consider(s) }
+        consider(current)
+        if !sortedByTs { candidates.sort { $0.timestamp < $1.timestamp } }
+        // Merge duplicate observations in one sorted pass so transport frequency cannot alter the estimate.
+        var readings: [UsageSnapshot] = []
+        readings.reserveCapacity(candidates.count)
+        for s in candidates {
+            if let last = readings.last, last.timestamp == s.timestamp {
+                if s.usedPercent > last.usedPercent { readings[readings.count - 1] = s }
+            } else {
+                readings.append(s)
+            }
+        }
         let decay = log(2.0) / (7 * 86400)
         var weightedBurn = 0.0, weightedSeconds = 0.0, coveredSeconds = 0.0
         var evidenceStart: Date?, evidenceEnd: Date?

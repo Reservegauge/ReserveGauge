@@ -81,7 +81,13 @@ struct NotificationThresholds: Codable, Hashable {
 /// All persisted user settings.
 struct AppSettings: Codable, Hashable {
     var enabledProviders: Set<Provider> = [.codex, .claude]
-    var showAntigravityUsage = false
+    var showAntigravityUsage: Bool {
+        get { enabledProviders.contains(.antigravity) }
+        set {
+            if newValue { enabledProviders.insert(.antigravity) }
+            else { enabledProviders.remove(.antigravity) }
+        }
+    }
     var showAntigravityPartnerModels = false
     var hiddenDashboardProviders: Set<DisplayProvider> = []
     var hiddenDashboardSections: Set<DashboardSection> = []
@@ -89,9 +95,8 @@ struct AppSettings: Codable, Hashable {
     var menuBarFocusedProvider: DisplayProvider? = .claude
 
     var trackedDisplayProviders: [DisplayProvider] {
-        let providers = Provider.allCases.filter { enabledProviders.contains($0) }
+        Provider.allCases.filter { enabledProviders.contains($0) }
             .compactMap { DisplayProvider(rawValue: $0.rawValue) }
-        return showAntigravityUsage && !demoMode ? providers + [.antigravity] : providers
     }
 
     var dashboardProviders: [DisplayProvider] {
@@ -157,6 +162,7 @@ struct AppSettings: Codable, Hashable {
     /// The provider+window the popover currently focuses in the chart.
     var focusedProvider: Provider = .claude
     var focusedWindow: WindowKind = .fiveHour
+    var focusedAntigravityGroup: String? = nil
     /// When true, Focus auto-tracks the most at-risk window (soonest to run out).
     /// Set false when the user manually pins a focus.
     var focusAuto: Bool = true
@@ -193,7 +199,93 @@ struct AppSettings: Codable, Hashable {
 
     static let `default` = AppSettings()
 
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case enabledProviders
+        case showAntigravityUsage
+        case showAntigravityPartnerModels
+        case hiddenDashboardProviders
+        case hiddenDashboardSections
+        case hiddenMenuBarProviders
+        case menuBarFocusedProvider
+        case forecastBasis
+        case menuBarDisplayMode
+        case notificationsEnabled
+        case notificationThresholds
+        case notificationCooldownMinutes
+        case notificationsSnoozedUntil
+        case notifyOnReset
+        case notifyUsageWarnings
+        case extraUsageBudgetGBP
+        case startAtLogin
+        case retentionDays
+        case demoMode
+        case hasOnboarded
+        case trialEndUpsellShown
+        case trialReminderDone
+        case cutoffCardShownResetAt
+        case cutoffCardShowCount
+        case showRemaining
+        case currencyGBP
+        case hideProPreview
+        case focusedProvider
+        case focusedWindow
+        case focusedAntigravityGroup
+        case focusAuto
+        case menuBarWindow
+        case previousClaudeStatusLineCommand
+        case claudeBridgeInstalled
+        case activityOrbEnabled
+        case activityHooksPrompted
+        case showAgentsInApp
+        case showSpendTracking
+    }
+
     init() {}
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        // Omit `.antigravity` from persisted `enabledProviders` so an older
+        // release reading this file keeps other providers (e.g. Grok) intact
+        // while `showAntigravityUsage` preserves the Antigravity toggle cleanly.
+        try c.encode(enabledProviders.subtracting([.antigravity]), forKey: .enabledProviders)
+        try c.encode(showAntigravityUsage, forKey: .showAntigravityUsage)
+        try c.encode(showAntigravityPartnerModels, forKey: .showAntigravityPartnerModels)
+        try c.encode(hiddenDashboardProviders, forKey: .hiddenDashboardProviders)
+        try c.encode(hiddenDashboardSections, forKey: .hiddenDashboardSections)
+        try c.encode(hiddenMenuBarProviders, forKey: .hiddenMenuBarProviders)
+        try c.encodeIfPresent(menuBarFocusedProvider, forKey: .menuBarFocusedProvider)
+        try c.encode(forecastBasis, forKey: .forecastBasis)
+        try c.encode(menuBarDisplayMode, forKey: .menuBarDisplayMode)
+        try c.encode(notificationsEnabled, forKey: .notificationsEnabled)
+        try c.encode(notificationThresholds, forKey: .notificationThresholds)
+        try c.encode(notificationCooldownMinutes, forKey: .notificationCooldownMinutes)
+        try c.encodeIfPresent(notificationsSnoozedUntil, forKey: .notificationsSnoozedUntil)
+        try c.encode(notifyOnReset, forKey: .notifyOnReset)
+        try c.encode(notifyUsageWarnings, forKey: .notifyUsageWarnings)
+        try c.encode(extraUsageBudgetGBP, forKey: .extraUsageBudgetGBP)
+        try c.encode(startAtLogin, forKey: .startAtLogin)
+        try c.encode(retentionDays, forKey: .retentionDays)
+        try c.encode(demoMode, forKey: .demoMode)
+        try c.encode(hasOnboarded, forKey: .hasOnboarded)
+        try c.encode(trialEndUpsellShown, forKey: .trialEndUpsellShown)
+        try c.encode(trialReminderDone, forKey: .trialReminderDone)
+        try c.encodeIfPresent(cutoffCardShownResetAt, forKey: .cutoffCardShownResetAt)
+        try c.encode(cutoffCardShowCount, forKey: .cutoffCardShowCount)
+        try c.encode(showRemaining, forKey: .showRemaining)
+        try c.encode(currencyGBP, forKey: .currencyGBP)
+        try c.encode(hideProPreview, forKey: .hideProPreview)
+        try c.encode(focusedProvider, forKey: .focusedProvider)
+        try c.encode(focusedWindow, forKey: .focusedWindow)
+        try c.encodeIfPresent(focusedAntigravityGroup, forKey: .focusedAntigravityGroup)
+        try c.encode(focusAuto, forKey: .focusAuto)
+        try c.encode(menuBarWindow, forKey: .menuBarWindow)
+        try c.encodeIfPresent(previousClaudeStatusLineCommand, forKey: .previousClaudeStatusLineCommand)
+        try c.encode(claudeBridgeInstalled, forKey: .claudeBridgeInstalled)
+        try c.encode(activityOrbEnabled, forKey: .activityOrbEnabled)
+        try c.encode(activityHooksPrompted, forKey: .activityHooksPrompted)
+        try c.encode(showAgentsInApp, forKey: .showAgentsInApp)
+        try c.encode(showSpendTracking, forKey: .showSpendTracking)
+    }
 
     /// Resilient decode: every key falls back to its default if missing or
     /// malformed, so adding a new field never wipes a user's saved settings on
@@ -204,8 +296,11 @@ struct AppSettings: Codable, Hashable {
         func g<T: Decodable>(_ k: CodingKeys, _ fallback: T) -> T {
             ((try? c.decodeIfPresent(T.self, forKey: k)) ?? nil) ?? fallback
         }
-        enabledProviders = g(.enabledProviders, def.enabledProviders).intersection(Provider.supported)
-        showAntigravityUsage = g(.showAntigravityUsage, def.showAntigravityUsage)
+        var enabled = g(.enabledProviders, def.enabledProviders).intersection(Provider.supported)
+        if (try? c.decodeIfPresent(Bool.self, forKey: .showAntigravityUsage)) == true {
+            enabled.insert(.antigravity)
+        }
+        enabledProviders = enabled
         showAntigravityPartnerModels = g(.showAntigravityPartnerModels, def.showAntigravityPartnerModels)
         hiddenDashboardProviders = g(.hiddenDashboardProviders, def.hiddenDashboardProviders)
         hiddenDashboardSections = g(.hiddenDashboardSections, def.hiddenDashboardSections)
@@ -233,6 +328,7 @@ struct AppSettings: Codable, Hashable {
         focusedProvider = g(.focusedProvider, def.focusedProvider)
         menuBarFocusedProvider = g(.menuBarFocusedProvider, DisplayProvider(rawValue: focusedProvider.rawValue))
         focusedWindow = g(.focusedWindow, def.focusedWindow)
+        focusedAntigravityGroup = (try? c.decodeIfPresent(String.self, forKey: .focusedAntigravityGroup)) ?? nil
         focusAuto = g(.focusAuto, def.focusAuto)
         menuBarWindow = g(.menuBarWindow, def.menuBarWindow)
         previousClaudeStatusLineCommand = (try? c.decodeIfPresent(String.self, forKey: .previousClaudeStatusLineCommand)) ?? nil

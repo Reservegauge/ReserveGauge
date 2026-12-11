@@ -9,31 +9,14 @@ struct ForecastCard: View {
     var body: some View {
         let providers = state.settings.dashboardProviders
         let focus = state.dashboardForecastFocus
-        let antigravity = state.showsAntigravityDetails
-        if focus != nil || antigravity {
+        if let focus {
             Card {
                 VStack(alignment: .leading, spacing: 10) {
                     if providers.count > 1 {
-                        let selection = antigravity ? .antigravity
-                            : focus.flatMap { DisplayProvider(rawValue: $0.provider.rawValue) }
+                        let selection = DisplayProvider(rawValue: focus.provider.rawValue)
                         providerTabs(providers, selection: selection)
                     }
-                    if antigravity {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(alignment: .firstTextBaseline) {
-                                Text("Forecast unavailable")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(Theme.textPrimary)
-                                Spacer()
-                                ProviderReadingLabel(freshness: state.antigravityFreshnessLabel(), source: "CLI")
-                            }
-                            Text("See current quota and reset times above.")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(Theme.textSecondary)
-                        }
-                    } else if let focus {
-                        ForecastCardContent(provider: focus.provider, window: focus.window)
-                    }
+                    ForecastCardContent(provider: focus.provider, window: focus.window)
                 }
             }
         }
@@ -46,9 +29,7 @@ struct ForecastCard: View {
                 let selected = selection == p
                 Button {
                     withAnimation(.spring(response: 0.22, dampingFraction: 0.8)) {
-                        if p == .antigravity {
-                            state.selectAntigravityTab()
-                        } else if let provider = p.forecastProvider {
+                        if let provider = p.forecastProvider {
                             state.setFocusedProvider(provider)
                         }
                     }
@@ -80,16 +61,49 @@ private struct ForecastCardContent: View {
 
     let provider: Provider
     let window: WindowKind
-    private var forecast: ForecastResult? { state.forecast(provider, window) }
-    private var series: [UsageSnapshot] { state.series(provider, window) }
+    private var isAntigravityUnavailable: Bool {
+        if provider == .antigravity, case .unavailable = state.antigravityDashboardUsage { return true }
+        return false
+    }
+    private var activeGroupKey: String? {
+        provider == .antigravity ? state.activeAntigravityGroupKey(for: window) : nil
+    }
+    private var visibleAntigravityGroups: [(key: String?, displayName: String)] {
+        provider == .antigravity ? state.visibleAntigravityGroups : []
+    }
+    private var activeGroupDisplayName: String? {
+        guard provider == .antigravity, visibleAntigravityGroups.count > 1 else { return nil }
+        let key = activeGroupKey
+        return visibleAntigravityGroups.first { $0.key == key }?.displayName
+    }
+    private var forecast: ForecastResult? {
+        if provider == .antigravity {
+            if isAntigravityUnavailable { return nil }
+            return state.antigravityForecast(groupKey: activeGroupKey, window: window) ?? state.forecast(provider, window)
+        }
+        return state.forecast(provider, window)
+    }
+    private var series: [UsageSnapshot] {
+        if provider == .antigravity {
+            return state.antigravitySeries(groupKey: activeGroupKey, window: window)
+        }
+        return state.series(provider, window)
+    }
     private var pace: PaceResult? {
-        state.longForecast(provider)?.id == forecast?.id || window == .monthly ? state.paces[provider] : nil
+        guard isLongWindow else { return nil }
+        if provider == .antigravity {
+            return state.antigravityPace(groupKey: activeGroupKey) ?? state.paces[provider]
+        }
+        return state.longForecast(provider)?.id == forecast?.id || window == .monthly ? state.paces[provider] : nil
     }
     private var isLongWindow: Bool { window == .sevenDay || window == .weekly || window == .monthly }
 
     var body: some View {
         Group {
             headerRow
+            if provider == .antigravity && visibleAntigravityGroups.count > 1 {
+                antigravityGroupPicker(visibleAntigravityGroups)
+            }
             summaryLines
             if let forecast, !forecast.isInactiveWindow {
                 RangeChartView(series: series, forecast: forecast, pace: pace, showIdealPace: isLongWindow, showRemaining: state.settings.showRemaining)
@@ -111,17 +125,54 @@ private struct ForecastCardContent: View {
     }
 
     private var headerRow: some View {
-        HStack {
-            Text(forecast == nil ? provider.displayName : "\(provider.displayName) \(window.longName)")
+        let available = state.availableSeries
+        let singleProvider = state.settings.dashboardProviders.count <= 1
+        let titlePrefix: String = {
+            guard let groupName = activeGroupDisplayName else { return provider.displayName }
+            return singleProvider ? "\(provider.displayName) · \(groupName)" : groupName
+        }()
+        return HStack {
+            Text(forecast == nil ? titlePrefix : "\(titlePrefix) \(window.longName)")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Theme.textPrimary)
             Spacer()
-            if !state.availableSeries.isEmpty { focusPicker }
+            if !available.isEmpty { focusPicker(available) }
         }
     }
 
-    private var focusPicker: some View {
-        Menu {
+    private func antigravityGroupPicker(_ groups: [(key: String?, displayName: String)]) -> some View {
+        let selectedKey = activeGroupKey
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach(groups.indices, id: \.self) { index in
+                    let group = groups[index]
+                    let selected = group.key == selectedKey
+                    let pillTitle = AntigravityUsage.isPartnerGroupName(group.key) ? "Claude & GPT" : group.displayName
+                    Button {
+                        state.setFocusedAntigravityGroup(group.key)
+                    } label: {
+                        Text(pillTitle)
+                            .font(.system(size: 10, weight: .medium))
+                            .lineLimit(1)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
+                            .background(selected ? Color.white.opacity(0.12) : Color.white.opacity(0.04),
+                                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(selected ? Color.white.opacity(0.20) : Theme.stroke, lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(group.displayName)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+        }
+    }
+
+    private func focusPicker(_ available: [(Provider, WindowKind)]) -> some View {
+        let agGroups = state.visibleAntigravityGroups
+        return Menu {
             Button {
                 state.settings.focusAuto = true   // back to auto-tracking the risk
                 state.refresh()
@@ -129,14 +180,28 @@ private struct ForecastCardContent: View {
                 Label("Auto · most at risk", systemImage: state.settings.focusAuto ? "checkmark" : "wand.and.stars")
             }
             Divider()
-            ForEach(state.availableSeries.indices, id: \.self) { i in
-                let pair = state.availableSeries[i]
-                Button {
-                    state.settings.focusAuto = false   // manual pick pins the focus
-                    state.settings.focusedProvider = pair.0
-                    state.settings.focusedWindow = pair.1
-                } label: {
-                    Text("\(pair.0.displayName) · \(pair.1.displayName)")
+            ForEach(available.indices, id: \.self) { i in
+                let pair = available[i]
+                if pair.0 == .antigravity && agGroups.count > 1 {
+                    ForEach(agGroups.indices, id: \.self) { j in
+                        let group = agGroups[j]
+                        if state.antigravityForecast(groupKey: group.key, window: pair.1) != nil
+                            || !state.antigravitySeries(groupKey: group.key, window: pair.1).isEmpty {
+                            Button {
+                                state.setFocusedAntigravityGroup(group.key, window: pair.1)
+                            } label: {
+                                Text("\(pair.0.displayName) · \(group.displayName) · \(pair.1.displayName)")
+                            }
+                        }
+                    }
+                } else {
+                    Button {
+                        state.settings.focusAuto = false   // manual pick pins the focus
+                        state.settings.focusedProvider = pair.0
+                        state.settings.focusedWindow = pair.1
+                    } label: {
+                        Text("\(pair.0.displayName) · \(pair.1.displayName)")
+                    }
                 }
             }
         } label: {
@@ -153,7 +218,9 @@ private struct ForecastCardContent: View {
 
     @ViewBuilder
     private var summaryLines: some View {
-        if let forecast {
+        if isAntigravityUnavailable, case .unavailable(let message) = state.antigravityDashboardUsage {
+            fact(message)
+        } else if let forecast {
             VStack(alignment: .leading, spacing: 5) {
                 if forecast.isInactiveWindow {
                     fact("No active window")
@@ -161,7 +228,10 @@ private struct ForecastCardContent: View {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         headline(forecast)
                         Spacer(minLength: 6)
-                        forecast.status.pill
+                        if provider != .antigravity || forecast.status == .limited
+                            || forecast.projectedCurve != nil || forecast.burnRatePercentPerHour != nil {
+                            forecast.status.pill
+                        }
                     }
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 12) { summaryFacts(forecast) }
@@ -170,6 +240,8 @@ private struct ForecastCardContent: View {
                     forecastContext(forecast)
                 }
             }
+        } else if provider == .antigravity, case .loading = state.antigravityDashboardUsage {
+            fact("Checking Antigravity quota…")
         } else {
             fact(state.quotaUnavailableReasons[provider] ?? "Waiting for quota readings.")
         }
@@ -193,6 +265,11 @@ private struct ForecastCardContent: View {
                                   color: forecast.status == .safe ? Theme.textPrimary : Theme.color(for: forecast.status))
                     fact("Estimated")
                 }
+            }
+        } else if provider == .antigravity && forecast.status != .limited {
+            VStack(alignment: .leading, spacing: 2) {
+                headlineValue("\(state.meter(forecast.currentUsedPercent)) \(state.meterNoun) now", color: Theme.textPrimary)
+                fact("Building Antigravity history…")
             }
         } else {
             headlineValue("\(state.meter(forecast.currentUsedPercent)) \(state.meterNoun) now", color: Theme.textPrimary)

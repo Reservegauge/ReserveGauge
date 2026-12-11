@@ -74,6 +74,22 @@ final class DemoProvider: UsageProvider {
                 model: "", modelDisplay: "",
                 effort: nil, speed: nil, plan: "Pro"
             )
+        case .antigravity:
+            return fiveHourSeries(
+                provider: .antigravity, now: now,
+                currentUsed: 25, resetInMinutes: 185,
+                model: "", modelDisplay: "",
+                effort: nil, speed: nil, plan: "Antigravity",
+                limitId: "antigravity:gemini models:5h",
+                limitName: "Gemini Models"
+            ) + longSeries(
+                provider: .antigravity, window: .weekly, now: now,
+                currentUsed: 36, durationMins: 10080, elapsedDays: 3.1,
+                model: "", modelDisplay: "",
+                effort: nil, speed: nil, plan: "Antigravity",
+                limitId: "antigravity:gemini models:weekly",
+                limitName: "Gemini Models"
+            )
         }
     }
 
@@ -83,7 +99,8 @@ final class DemoProvider: UsageProvider {
         provider: Provider, now: Date,
         currentUsed: Double, resetInMinutes: Double,
         model: String, modelDisplay: String,
-        effort: String?, speed: String?, plan: String
+        effort: String?, speed: String?, plan: String,
+        limitId: String? = nil, limitName: String? = nil
     ) -> [UsageSnapshot] {
         let resetAt = now.addingTimeInterval(resetInMinutes * 60)
         let duration: Double = 300
@@ -104,7 +121,7 @@ final class DemoProvider: UsageProvider {
                 provider: provider, timestamp: ts, windowKind: .fiveHour,
                 usedPercent: (used * 10).rounded() / 10,
                 resetAt: resetAt, windowDurationMins: duration,
-                limitId: "\(provider.rawValue)-5h", limitName: "5-hour limit",
+                limitId: limitId ?? "\(provider.rawValue)-5h", limitName: limitName ?? "5-hour limit",
                 modelId: model, modelDisplayName: modelDisplay,
                 effortLevel: effort, thinkingEnabled: provider == .claude ? true : nil,
                 speedMode: speed, planType: plan,
@@ -119,7 +136,8 @@ final class DemoProvider: UsageProvider {
         provider: Provider, window: WindowKind, now: Date,
         currentUsed: Double, durationMins: Double, elapsedDays: Double,
         model: String, modelDisplay: String,
-        effort: String?, speed: String?, plan: String
+        effort: String?, speed: String?, plan: String,
+        limitId: String? = nil, limitName: String? = nil
     ) -> [UsageSnapshot] {
         // Respect the series duration, including 30-day monthly sample quotas.
         let resetAt = now.addingTimeInterval(durationMins * 60 - elapsedDays * 86_400)
@@ -133,7 +151,7 @@ final class DemoProvider: UsageProvider {
                 provider: provider, timestamp: ts, windowKind: window,
                 usedPercent: (used * 10).rounded() / 10,
                 resetAt: resetAt, windowDurationMins: durationMins,
-                limitId: "\(provider.rawValue)-\(window.rawValue)", limitName: window.longName,
+                limitId: limitId ?? "\(provider.rawValue)-\(window.rawValue)", limitName: limitName ?? window.longName,
                 modelId: model, modelDisplayName: modelDisplay,
                 effortLevel: effort, thinkingEnabled: provider == .claude ? true : nil,
                 speedMode: speed, planType: plan,

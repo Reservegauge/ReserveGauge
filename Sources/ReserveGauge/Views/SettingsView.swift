@@ -76,7 +76,7 @@ struct SettingsView: View {
             Toggle("Codex", isOn: binding(for: .codex))
             Toggle("Claude Code", isOn: binding(for: .claude))
             Toggle("Grok", isOn: binding(for: .grok))
-            Toggle("Google Antigravity", isOn: $state.settings.showAntigravityUsage)
+            Toggle("Google Antigravity", isOn: binding(for: .antigravity))
 
             Divider().overlay(Theme.divider).padding(.vertical, 2)
             Text("How to connect")
@@ -121,7 +121,7 @@ struct SettingsView: View {
             if settings.dashboardProviders.contains(.antigravity) {
                 Toggle("Show Claude and GPT in the Antigravity card",
                        isOn: $state.settings.showAntigravityPartnerModels)
-                    .help("Controls the dashboard card. The menu bar still uses the lowest active quota.")
+                    .help("Controls the dashboard card and forecast tab. The menu bar still tracks the lowest active quota and status across all Antigravity groups.")
             }
 
             Divider().overlay(Theme.divider)
