@@ -1,0 +1,142 @@
+name: Publish Windows npm installer
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Windows release tag to publish (for example windows-v0.1.16-preview.1)"
+        required: true
+        type: string
+      confirm_publish:
+        description: "Confirm publishing this tag's windows/npm package to npm"
+        required: true
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: publish-npm
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish windows/npm via Trusted Publishing
+    if: >-
+      (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'windows-v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.confirm_publish == true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Resolve and validate release tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "release" ]; then
+            TAG="$RELEASE_TAG"
+          else
+            TAG="$INPUT_TAG"
+          fi
+          if [[ ! "$TAG" =~ ^windows-v([0-9]+\.[0-9]+\.[0-9]+)(-preview\.[0-9]+)?$ ]]; then
+            echo "Refusing unexpected tag format: $TAG" >&2
+            exit 1
+          fi
+          VERSION="${BASH_REMATCH[1]}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Verify npm CLI, manifest, and release asset SHA-256
+        id: verify
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          read -r ASSET_URL EXPECTED_SHA < <(node -e '
+            const fs = require("node:fs");
+            const { execFileSync } = require("node:child_process");
+            const npmVer = execFileSync("npm", ["--version"], { encoding: "utf8" }).trim();
+            const [maj, min, pat] = npmVer.split(".").map(Number);
+            if (maj < 11 || (maj === 11 && (min < 5 || (min === 5 && pat < 1)))) {
+              throw new Error(`npm >= 11.5.1 required for Trusted Publishing; found ${npmVer}`);
+            }
+            const pkg = JSON.parse(fs.readFileSync("windows/npm/package.json", "utf8"));
+            if (pkg.name !== "reservegauge") throw new Error(`Unexpected package name: ${pkg.name}`);
+            if (pkg.version !== process.env.VERSION) {
+              throw new Error(`package.json version (${pkg.version}) != tag version (${process.env.VERSION})`);
+            }
+            const expectedUrl = `https://github.com/${process.env.REPO}/releases/download/${process.env.TAG}/ReserveGauge-Windows-preview.zip`;
+            if (pkg.reservegauge?.url !== expectedUrl) {
+              throw new Error(`package.json url (${pkg.reservegauge?.url}) != ${expectedUrl}`);
+            }
+            if (!/^[0-9a-f]{64}$/.test(pkg.reservegauge?.sha256 || "")) {
+              throw new Error(`Invalid sha256 in package.json: ${pkg.reservegauge?.sha256}`);
+            }
+            console.error(`Manifest OK: ${pkg.name}@${pkg.version}, npm ${npmVer}`);
+            process.stdout.write(`${expectedUrl} ${pkg.reservegauge.sha256}\n`);
+          ')
+
+          TMP_ZIP="$(mktemp)"
+          trap 'rm -f "$TMP_ZIP"' EXIT
+          DOWNLOADED=0
+          for attempt in 1 2 3 4 5 6; do
+            if curl -fsSL -o "$TMP_ZIP" "$ASSET_URL"; then
+              DOWNLOADED=1
+              break
+            fi
+            echo "Waiting for release asset (attempt $attempt/6)..."
+            sleep 5
+          done
+          if [ "$DOWNLOADED" -ne 1 ]; then
+            echo "Release asset not downloadable: $ASSET_URL" >&2
+            exit 1
+          fi
+          ACTUAL_SHA="$(sha256sum "$TMP_ZIP" | awk '{print $1}')"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "SHA-256 mismatch! expected=$EXPECTED_SHA actual=$ACTUAL_SHA" >&2
+            exit 1
+          fi
+          echo "Verified live asset SHA-256: $ACTUAL_SHA"
+
+          node -e '
+            const assert = require("node:assert/strict");
+            const { parse } = require("./windows/npm/bin/reservegauge.js");
+            assert.deepEqual(parse(["install", "--start", "--dir", "x"]), { start: true, help: false, dir: "x" });
+            assert.throws(() => parse(["--force"]), /Unknown option/);
+          '
+          npm --prefix windows/npm pack --dry-run
+
+          PUBLISHED_VER="$(npm view "reservegauge@${VERSION}" version 2>/dev/null || true)"
+          if [ "$PUBLISHED_VER" = "$VERSION" ]; then
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+            echo "reservegauge@${VERSION} is already published on npm; skipping publish."
+          else
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish to npm via Trusted Publishing
+        if: steps.verify.outputs.already_published != 'true'
+        working-directory: windows/npm
+        run: npm publish --provenance --access public
