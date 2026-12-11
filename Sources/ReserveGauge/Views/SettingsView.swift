@@ -121,7 +121,7 @@ struct SettingsView: View {
             if settings.dashboardProviders.contains(.antigravity) {
                 Toggle("Show Claude and GPT in the Antigravity card",
                        isOn: $state.settings.showAntigravityPartnerModels)
-                    .help("Controls the dashboard card and forecast tab. The menu bar still tracks the lowest active quota and status across all Antigravity groups.")
+                    .help("Controls the dashboard card, forecast tab and alerts. The menu bar still tracks the lowest active quota and status across all Antigravity groups.")
             }
 
             Divider().overlay(Theme.divider)

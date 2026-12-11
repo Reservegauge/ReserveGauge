@@ -235,7 +235,9 @@ enum ForecastLedger {
         lock.lock(); defer { lock.unlock() }
         do {
             try Data("[]".utf8).write(to: url, options: .atomic)
-            try? FileManager.default.removeItem(at: antigravityURL)
+            if FileManager.default.fileExists(atPath: antigravityURL.path) {
+                try FileManager.default.removeItem(at: antigravityURL)
+            }
             entries = []
             return true
         } catch { return false }
@@ -279,9 +281,24 @@ enum ForecastLedger {
         return 3
     }
 
+    private static func chronological(_ lhs: ForecastCheckpoint, _ rhs: ForecastCheckpoint) -> Bool {
+        if lhs.forecastAt != rhs.forecastAt { return lhs.forecastAt < rhs.forecastAt }
+        if lhs.resetAt != rhs.resetAt { return lhs.resetAt < rhs.resetAt }
+        if lhs.provider.rawValue != rhs.provider.rawValue { return lhs.provider.rawValue < rhs.provider.rawValue }
+        if (lhs.limitId ?? "") != (rhs.limitId ?? "") { return (lhs.limitId ?? "") < (rhs.limitId ?? "") }
+        return lhs.windowKind.rawValue < rhs.windowKind.rawValue
+    }
+
     private static func trim(now: Date) {
-        entries = entries.filter { $0.forecastAt >= now.addingTimeInterval(-retention) }
-        if entries.count > maxEntries { entries = Array(entries.suffix(maxEntries)) }
+        let cutoff = now.addingTimeInterval(-retention)
+        let retained = entries.filter { $0.forecastAt >= cutoff }
+        let standard = retained.filter { $0.provider != .antigravity }
+            .sorted(by: chronological)
+            .suffix(maxEntries)
+        let antigravity = retained.filter { $0.provider == .antigravity }
+            .sorted(by: chronological)
+            .suffix(maxEntries)
+        entries = (Array(standard) + Array(antigravity)).sorted(by: chronological)
     }
 
     private struct LossyCheckpoint: Decodable {
@@ -295,24 +312,36 @@ enum ForecastLedger {
                   let decoded = try? JSONDecoder().decode([LossyCheckpoint].self, from: data) else { return [] }
             return decoded.compactMap(\.value)
         }
+        let primary = decodeFile(url)
+        let ag = decodeFile(antigravityURL)
+        let needsMigration = primary.contains { $0.provider == .antigravity }
         var combined: [ForecastCheckpoint] = []
         var seen = Set<ForecastCheckpoint>()
-        for checkpoint in decodeFile(url) + decodeFile(antigravityURL) where seen.insert(checkpoint).inserted {
+        for checkpoint in primary + ag where seen.insert(checkpoint).inserted {
             combined.append(checkpoint)
         }
+        combined.sort(by: chronological)
+        if needsMigration { writeFiles(for: combined) }
         return combined
     }
 
     private static func save() {
-        let standard = entries.filter { $0.provider != .antigravity }
-        let antigravity = entries.filter { $0.provider == .antigravity }
+        writeFiles(for: entries)
+    }
+
+    private static func writeFiles(for list: [ForecastCheckpoint]) {
+        let standard = list.filter { $0.provider != .antigravity }
+        let antigravity = list.filter { $0.provider == .antigravity }
+        if antigravity.isEmpty {
+            if FileManager.default.fileExists(atPath: antigravityURL.path) {
+                try? FileManager.default.removeItem(at: antigravityURL)
+            }
+        } else {
+            guard let data = try? JSONEncoder().encode(antigravity),
+                  (try? data.write(to: antigravityURL, options: .atomic)) != nil else { return }
+        }
         if let data = try? JSONEncoder().encode(standard) {
             try? data.write(to: url, options: .atomic)
-        }
-        if antigravity.isEmpty {
-            try? FileManager.default.removeItem(at: antigravityURL)
-        } else if let data = try? JSONEncoder().encode(antigravity) {
-            try? data.write(to: antigravityURL, options: .atomic)
         }
     }
 }

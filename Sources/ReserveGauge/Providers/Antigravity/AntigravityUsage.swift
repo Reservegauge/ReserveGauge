@@ -59,6 +59,13 @@ enum AntigravityUsage: Equatable, Sendable {
         isPartnerGroupName(name) ? "Claude and GPT in Antigravity" : name
     }
 
+    static func shortGroupName(_ name: String) -> String {
+        if isPartnerGroupName(name) || name.caseInsensitiveCompare("Claude and GPT in Antigravity") == .orderedSame {
+            return "Claude & GPT"
+        }
+        return displayGroupName(name)
+    }
+
     struct Bucket: Equatable, Identifiable, Sendable {
         let window: Window
         let remaining: Double

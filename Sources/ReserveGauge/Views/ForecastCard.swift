@@ -147,7 +147,7 @@ private struct ForecastCardContent: View {
                 ForEach(groups.indices, id: \.self) { index in
                     let group = groups[index]
                     let selected = group.key == selectedKey
-                    let pillTitle = AntigravityUsage.isPartnerGroupName(group.key) ? "Claude & GPT" : group.displayName
+                    let pillTitle = AntigravityUsage.shortGroupName(group.displayName)
                     Button {
                         state.setFocusedAntigravityGroup(group.key)
                     } label: {
@@ -269,7 +269,7 @@ private struct ForecastCardContent: View {
         } else if provider == .antigravity && forecast.status != .limited {
             VStack(alignment: .leading, spacing: 2) {
                 headlineValue("\(state.meter(forecast.currentUsedPercent)) \(state.meterNoun) now", color: Theme.textPrimary)
-                fact("Building Antigravity history…")
+                fact(series.count <= 1 ? "Building Antigravity history…" : "Not enough activity yet")
             }
         } else {
             headlineValue("\(state.meter(forecast.currentUsedPercent)) \(state.meterNoun) now", color: Theme.textPrimary)

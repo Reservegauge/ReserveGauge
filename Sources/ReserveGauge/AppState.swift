@@ -70,10 +70,15 @@ final class AppState: ObservableObject {
         antigravityUsage.forDashboard(showPartnerModels: settings.showAntigravityPartnerModels)
     }
     var hasAntigravityReader: Bool { antigravityReader != nil }
-    private var liveAntigravityGroupKeys: Set<String>? {
+    private var liveAntigravityBuckets: Set<AntigravityUsage.BucketKey>? {
         guard !settings.demoMode, hasAntigravityReader else { return nil }
         guard case .current(let groups) = antigravityUsage else { return [] }
-        return Set(groups.map { AntigravityUsage.normalizedGroupKey($0.name) })
+        return Set(groups.flatMap { group in
+            group.buckets.map { AntigravityUsage.BucketKey(groupName: group.name, window: $0.window) }
+        })
+    }
+    private var liveAntigravityGroupKeys: Set<String>? {
+        liveAntigravityBuckets.map { Set($0.compactMap(\.groupKey)) }
     }
     var hiddenAntigravityPartnerNotice: String? {
         guard !settings.showAntigravityPartnerModels,
@@ -666,7 +671,7 @@ final class AppState: ObservableObject {
         let accountKeys = currentAccountKeys()
         let claudeScopeSince = servicesEnabled ? ClaudeOAuthUsage.accountScope.since : nil
         let providers = sortedEnabledProviders
-        let liveAntigravityGroups = self.liveAntigravityGroupKeys
+        let liveAntigravityBuckets = self.liveAntigravityBuckets
         let store = snapshotStore
         let history = usageHistory
         let cachedCompute = snapshotComputeCache
@@ -676,7 +681,7 @@ final class AppState: ObservableObject {
                                           store: store, history: history, now: now,
                                           quotaUnavailableReasons: quotaUnavailableReasons,
                                           accountKeys: accountKeys, claudeScopeSince: claudeScopeSince,
-                                          liveAntigravityGroups: liveAntigravityGroups,
+                                          liveAntigravityBuckets: liveAntigravityBuckets,
                                           computeCache: cachedCompute)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -685,7 +690,7 @@ final class AppState: ObservableObject {
                     || self.settings.showAntigravityPartnerModels != settings.showAntigravityPartnerModels
                     || self.settings.demoMode != settings.demoMode
                     || self.settings.forecastBasis != settings.forecastBasis
-                    || self.liveAntigravityGroupKeys != liveAntigravityGroups
+                    || self.liveAntigravityBuckets != liveAntigravityBuckets
                     || self.currentQuotaUnavailableReasons() != quotaUnavailableReasons
                     || self.currentAccountKeys() != accountKeys
                     || (self.servicesEnabled ? ClaudeOAuthUsage.accountScope.since : nil) != claudeScopeSince
@@ -791,49 +796,108 @@ final class AppState: ObservableObject {
                 let pace = scoped || forecast.windowKind == .fiveHour ? nil : bundle.paces[forecast.provider]
                 return .init(forecast: forecast, label: label, pace: pace)
             }
-            if settings.enabledProviders.contains(.antigravity) {
-                let visibleAg = visibleAntigravityGroups
-                for group in visibleAg {
-                    for window in bundle.index.antigravityWindowsByGroup[group.key] ?? [] {
-                        let bucketKey = AntigravityUsage.BucketKey(groupKey: group.key, windowKind: window)
-                        guard let forecast = bundle.antigravityGroupForecasts[bucketKey],
-                              let reading = bundle.antigravityGroupObservations[bucketKey]
-                                  ?? bundle.index.antigravityLatestByKey[bucketKey],
-                              NotificationManager.eligibleForWarnings(reading, health: providerHealth[.antigravity], now: now)
-                        else { continue }
-                        let label = visibleAg.count > 1
-                            ? "\(group.displayName) · \(forecast.windowKind.displayName)"
-                            : forecast.windowKind.displayName
-                        let keyPrefix = "antigravity-\(group.key ?? "default")-\(forecast.windowKind.rawValue)"
-                        let pace = forecast.windowKind == .fiveHour ? nil : bundle.antigravityGroupPaces[group.key]
-                        warnings.append(.init(forecast: forecast, label: label, pace: pace, keyPrefix: keyPrefix))
-                    }
-                }
-            }
+            let visibleAg = visibleAntigravityGroups
+            warnings += Self.buildAntigravityWarnings(
+                settings: settings,
+                visibleGroups: visibleAg,
+                windowsByGroup: { antigravityWindows(for: $0) },
+                forecasts: bundle.antigravityGroupForecasts,
+                observation: { bundle.antigravityGroupObservations[$0] ?? bundle.index.antigravityLatestByKey[$0] },
+                paces: bundle.antigravityGroupPaces,
+                health: providerHealth[.antigravity],
+                now: now
+            )
             NotificationManager.shared.evaluate(warnings: warnings, settings: settings, now: now)
             NotificationManager.shared.evaluateBudget(claudeExtraUsage, settings: settings)
             NotificationManager.shared.weeklyRecap(text: weeklyRecapText(), settings: settings)
         }
         recordActiveAccounts(forecasts: bundle.forecasts, settings: settings, now: now)
-        let visibleAg = visibleAntigravityGroups
-        let agResets: [NotificationManager.AntigravityResetReminder] = settings.enabledProviders.contains(.antigravity) ? visibleAg.flatMap { group -> [NotificationManager.AntigravityResetReminder] in
-            let windows = bundle.index.antigravityWindowsByGroup[group.key] ?? []
-            return windows.compactMap { window in
+        let agResets = Self.buildAntigravityResetReminders(
+            settings: settings,
+            visibleGroups: visibleAntigravityGroups,
+            windowsByGroup: { antigravityWindows(for: $0) },
+            forecasts: bundle.antigravityGroupForecasts
+        )
+        NotificationManager.shared.evaluateResets(forecasts: Array(bundle.forecasts.values),
+                                                  accounts: otherAccounts, settings: settings,
+                                                  antigravityResets: agResets)
+    }
+
+    func antigravityWarnings(now: Date = Date()) -> [NotificationManager.WindowWarning] {
+        Self.buildAntigravityWarnings(
+            settings: settings,
+            visibleGroups: visibleAntigravityGroups,
+            windowsByGroup: { antigravityWindows(for: $0) },
+            forecasts: antigravityGroupForecasts,
+            observation: { snapshotIndex.antigravityLatestByKey[$0] },
+            paces: antigravityGroupPaces,
+            health: providerHealth[.antigravity],
+            now: now
+        )
+    }
+
+    func antigravityResetReminders() -> [NotificationManager.AntigravityResetReminder] {
+        Self.buildAntigravityResetReminders(
+            settings: settings,
+            visibleGroups: visibleAntigravityGroups,
+            windowsByGroup: { antigravityWindows(for: $0) },
+            forecasts: antigravityGroupForecasts
+        )
+    }
+
+    private static func buildAntigravityWarnings(
+        settings: AppSettings,
+        visibleGroups: [(key: String?, displayName: String)],
+        windowsByGroup: (String?) -> [WindowKind],
+        forecasts: [AntigravityUsage.BucketKey: ForecastResult],
+        observation: (AntigravityUsage.BucketKey) -> UsageSnapshot?,
+        paces: [String?: PaceResult],
+        health: ProviderHealth?,
+        now: Date
+    ) -> [NotificationManager.WindowWarning] {
+        guard settings.enabledProviders.contains(.antigravity) else { return [] }
+        var warnings: [NotificationManager.WindowWarning] = []
+        for group in visibleGroups {
+            let shortName = AntigravityUsage.shortGroupName(group.displayName)
+            for window in windowsByGroup(group.key) {
                 let bucketKey = AntigravityUsage.BucketKey(groupKey: group.key, windowKind: window)
-                guard let forecast = bundle.antigravityGroupForecasts[bucketKey],
+                guard let forecast = forecasts[bucketKey],
+                      let reading = observation(bucketKey),
+                      NotificationManager.eligibleForWarnings(reading, health: health, now: now)
+                else { continue }
+                let label = visibleGroups.count > 1
+                    ? "\(shortName) · \(forecast.windowKind.displayName)"
+                    : forecast.windowKind.displayName
+                let keyPrefix = "antigravity-\(group.key ?? "default")-\(forecast.windowKind.rawValue)"
+                let pace = forecast.windowKind == .fiveHour ? nil : paces[group.key]
+                warnings.append(.init(forecast: forecast, label: label, pace: pace, keyPrefix: keyPrefix))
+            }
+        }
+        return warnings
+    }
+
+    private static func buildAntigravityResetReminders(
+        settings: AppSettings,
+        visibleGroups: [(key: String?, displayName: String)],
+        windowsByGroup: (String?) -> [WindowKind],
+        forecasts: [AntigravityUsage.BucketKey: ForecastResult]
+    ) -> [NotificationManager.AntigravityResetReminder] {
+        guard settings.enabledProviders.contains(.antigravity) else { return [] }
+        return visibleGroups.flatMap { group -> [NotificationManager.AntigravityResetReminder] in
+            let shortName = AntigravityUsage.shortGroupName(group.displayName)
+            return windowsByGroup(group.key).compactMap { window in
+                let bucketKey = AntigravityUsage.BucketKey(groupKey: group.key, windowKind: window)
+                guard let forecast = forecasts[bucketKey],
                       let resetAt = forecast.resetAt else { return nil }
                 let winText = window == .fiveHour ? "5-hour" : window.displayName
-                let label = visibleAg.count > 1 ? "\(group.displayName) \(winText)" : winText
+                let label = visibleGroups.count > 1 ? "\(shortName) \(winText)" : winText
                 return NotificationManager.AntigravityResetReminder(
                     id: "scheduled-antigravity-\(group.key ?? "default")-\(window.rawValue)-reset",
                     label: label,
                     resetAt: resetAt
                 )
             }
-        } : []
-        NotificationManager.shared.evaluateResets(forecasts: Array(bundle.forecasts.values),
-                                                  accounts: otherAccounts, settings: settings,
-                                                  antigravityResets: agResets)
+        }
     }
 
     /// Note each enabled provider's currently signed-in account and its reset
@@ -892,7 +956,7 @@ final class AppState: ObservableObject {
                                             store: SnapshotStore, history: UsageHistory,
                                             now: Date, quotaUnavailableReasons: [Provider: String],
                                             accountKeys: [Provider: String], claudeScopeSince: Date?,
-                                            liveAntigravityGroups: Set<String>? = nil,
+                                            liveAntigravityBuckets: Set<AntigravityUsage.BucketKey>? = nil,
                                             computeCache: SnapshotComputeCache?) -> ForecastBundle {
         let (snaps, index, nextComputeCache) = workingSnapshotsAndIndex(
             settings: settings, providers: providers, store: store, history: history,
@@ -924,6 +988,7 @@ final class AppState: ObservableObject {
         for provider in providers where quotaUnavailableReasons[provider] == nil {
             if provider == .antigravity {
                 let showPartner = settings.showAntigravityPartnerModels
+                let liveAntigravityGroups = liveAntigravityBuckets.map { Set($0.compactMap(\.groupKey)) }
                 var bestVisible: [WindowKind: (forecast: ForecastResult, latest: UsageSnapshot?, pace: PaceResult?, calibration: CalibratedProjection?)] = [:]
                 for groupKey in index.antigravityGroupOrder {
                     if let liveAntigravityGroups, !(groupKey.map { liveAntigravityGroups.contains($0) } ?? false) {
@@ -934,6 +999,9 @@ final class AppState: ObservableObject {
                     let windows = index.antigravityWindowsByGroup[groupKey] ?? []
                     for window in windows {
                         let bucketKey = AntigravityUsage.BucketKey(groupKey: groupKey, windowKind: window)
+                        if let liveAntigravityBuckets, !liveAntigravityBuckets.contains(bucketKey) {
+                            continue
+                        }
                         let series = index.antigravitySeriesByKey[bucketKey] ?? []
                         let calSuffix = groupKey ?? "default"
                         let calKey = "antigravity-\(calSuffix)-long"
@@ -1379,7 +1447,11 @@ final class AppState: ObservableObject {
     func latestSnapshot(_ provider: Provider, _ window: WindowKind) -> UsageSnapshot? {
         if provider == .antigravity {
             let groupKey = activeAntigravityGroupKey(for: window)
-            return snapshotIndex.antigravityLatestByKey[AntigravityUsage.BucketKey(groupKey: groupKey, windowKind: window)]
+            let bucketKey = AntigravityUsage.BucketKey(groupKey: groupKey, windowKind: window)
+            if let liveBuckets = liveAntigravityBuckets, !liveBuckets.contains(bucketKey) {
+                return nil
+            }
+            return snapshotIndex.antigravityLatestByKey[bucketKey]
                 ?? snapshotIndex.latestBySeries[SeriesKey(provider: provider, windowKind: window)]
         }
         return snapshotIndex.latestBySeries[SeriesKey(provider: provider, windowKind: window)]
@@ -1418,7 +1490,9 @@ final class AppState: ObservableObject {
     }
 
     func antigravityWindows(for groupKey: String?) -> [WindowKind] {
-        snapshotIndex.antigravityWindowsByGroup[groupKey] ?? []
+        let windows = snapshotIndex.antigravityWindowsByGroup[groupKey] ?? []
+        guard let liveBuckets = liveAntigravityBuckets else { return windows }
+        return windows.filter { liveBuckets.contains(AntigravityUsage.BucketKey(groupKey: groupKey, windowKind: $0)) }
     }
 
     func mostUrgentAntigravityGroupKey(for window: WindowKind, visibleOnly: Bool = true) -> String? {
@@ -1454,7 +1528,11 @@ final class AppState: ObservableObject {
     }
 
     func antigravitySeries(groupKey: String?, window: WindowKind) -> [UsageSnapshot] {
-        snapshotIndex.antigravitySeriesByKey[AntigravityUsage.BucketKey(groupKey: groupKey, windowKind: window)] ?? []
+        let bucketKey = AntigravityUsage.BucketKey(groupKey: groupKey, windowKind: window)
+        if let liveBuckets = liveAntigravityBuckets, !liveBuckets.contains(bucketKey) {
+            return []
+        }
+        return snapshotIndex.antigravitySeriesByKey[bucketKey] ?? []
     }
 
     func antigravityPace(groupKey: String?) -> PaceResult? {
