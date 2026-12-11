@@ -5,8 +5,21 @@ using System.Text.Json;
 namespace ReserveGauge.Windows;
 
 /// <param name="LowConfidence">The writer marked the reading as an estimate; the Mac keeps those out of forecast evidence.</param>
-internal sealed record Snapshot(string Provider, DateTimeOffset Timestamp, DateTimeOffset ResetAt, double UsedPercent, double RemainingPercent, double WindowDurationMins, double[]? ReportedWindows = null, bool? BridgeUsesLock = null, double[]? IdleWindows = null, bool LowConfidence = false)
-{ internal string WindowLabel => WindowDurationMins < 1_440 ? $"{Math.Round(WindowDurationMins / 60):0}h" : $"{Math.Round(WindowDurationMins / 1_440):0}d"; }
+/// <param name="LimitId">Antigravity only: the model group, such as "antigravity:gemini-models". Null for one-quota providers.</param>
+/// <param name="LimitName">Antigravity only: the model group's display name.</param>
+/// <param name="ReportedSeries">Antigravity only: every group and window in the report, as <see cref="SeriesKey"/>s.</param>
+internal sealed record Snapshot(string Provider, DateTimeOffset Timestamp, DateTimeOffset ResetAt, double UsedPercent, double RemainingPercent, double WindowDurationMins, double[]? ReportedWindows = null, bool? BridgeUsesLock = null, double[]? IdleWindows = null, bool LowConfidence = false,
+    string? LimitId = null, string? LimitName = null, string[]? ReportedSeries = null)
+{
+    internal string WindowLabel => WindowDurationMins < 1_440 ? $"{Math.Round(WindowDurationMins / 60):0}h" : $"{Math.Round(WindowDurationMins / 1_440):0}d";
+
+    /// <summary>One quota's history: the window length, prefixed by the model group when there is one.</summary>
+    internal string SeriesKey => LimitId is { Length: > 0 } id
+        ? $"{id}@{WindowDurationMins.ToString("0", CultureInfo.InvariantCulture)}"
+        : WindowDurationMins.ToString("0", CultureInfo.InvariantCulture);
+
+    internal bool IsPartnerGroup => Provider == "gemini" && AntigravityGroup.IsPartner(LimitId, LimitName);
+}
 
 internal enum PaceStatus { NoData, Safe, Watch, Risky, LimitLikely, Limited }
 
@@ -30,23 +43,61 @@ internal sealed record ForecastAssessment(PaceStatus Status, double? ProjectedUs
 /// <summary>One quota window of one provider: its latest reading and where it is heading.</summary>
 internal sealed record QuotaWindow(Snapshot Latest, ForecastAssessment Forecast)
 {
-    /// <summary>Only active windows in the latest complete provider report are current.</summary>
-    internal static IReadOnlyList<QuotaWindow> For(string provider, IEnumerable<Snapshot> snapshots, DateTimeOffset? now = null)
+    /// <summary>Only active windows in the latest complete provider report are current. Each Antigravity model group
+    /// is its own series, so one group's figures never move another's forecast.</summary>
+    /// <param name="includePartnerGroups">False hides Antigravity's Claude and GPT group, as the Mac's setting does.</param>
+    internal static IReadOnlyList<QuotaWindow> For(string provider, IEnumerable<Snapshot> snapshots, DateTimeOffset? now = null, bool includePartnerGroups = true)
     {
         var current = now ?? DateTimeOffset.UtcNow;
         var mine = snapshots.Where(s => s.Provider == provider).ToList();
         if (mine.Count == 0) { return []; }
-        var report = mine.Where(s => s.ReportedWindows is not null).MaxBy(s => s.Timestamp);
+        var report = mine.Where(s => s.ReportedSeries is not null || s.ReportedWindows is not null).MaxBy(s => s.Timestamp);
         var newest = mine.Max(s => s.Timestamp);
-        return mine.GroupBy(s => s.WindowDurationMins)
+        var newestGrouped = mine.Where(s => s.LimitId is { Length: > 0 }).Select(s => (DateTimeOffset?)s.Timestamp).Max();
+        // A reading from before model groups were recorded gives way once a grouped one is as new.
+        bool Superseded(Snapshot latest) => latest.LimitId is not { Length: > 0 } && newestGrouped is { } grouped && grouped >= latest.Timestamp;
+        var order = report?.ReportedSeries is { Length: > 0 } reported ? reported : null;
+        int Rank(Snapshot latest)
+        {
+            if (order is null || latest.LimitId is not { Length: > 0 } id) { return int.MaxValue; }
+            var index = Array.FindIndex(order, entry => entry == latest.SeriesKey || entry.StartsWith(id + "@", StringComparison.Ordinal));
+            return index < 0 ? int.MaxValue : index;
+        }
+        return mine.GroupBy(s => (LimitId: s.LimitId ?? "", s.WindowDurationMins))
             .Select(series => (Latest: series.MaxBy(s => s.Timestamp)!, Series: series))
             .Where(item => item.Latest.ResetAt > current
-                && (report is null
-                    ? newest - item.Latest.Timestamp < TimeSpan.FromHours(2)
-                    : report.ReportedWindows!.Contains(item.Latest.WindowDurationMins)))
-            .OrderBy(item => item.Latest.WindowDurationMins)
+                && !(provider == "gemini" && !includePartnerGroups && item.Latest.IsPartnerGroup)
+                && (report?.ReportedSeries is { Length: > 0 } reportedSeries
+                    ? reportedSeries.Contains(item.Latest.SeriesKey, StringComparer.Ordinal)
+                    : report?.ReportedWindows is { Length: > 0 } reportedWindows
+                        ? reportedWindows.Contains(item.Latest.WindowDurationMins) && !Superseded(item.Latest)
+                            // A newer report without model groups (written after a rollback to a version without them)
+                            // replaces the groups read before it, until the next grouped report.
+                            && !(report.LimitId is null && item.Latest.LimitId is { Length: > 0 } && item.Latest.Timestamp < report.Timestamp)
+                        : newest - item.Latest.Timestamp < TimeSpan.FromHours(2) && !Superseded(item.Latest)))
+            .OrderBy(item => Rank(item.Latest))
+            .ThenBy(item => item.Latest.IsPartnerGroup)
+            .ThenBy(item => item.Latest.LimitName ?? "", StringComparer.Ordinal)
+            .ThenBy(item => item.Latest.LimitId ?? "", StringComparer.Ordinal)
+            .ThenBy(item => item.Latest.WindowDurationMins)
             .Select(item => new QuotaWindow(item.Latest, ReserveGauge.Windows.Forecast.Assess(item.Series, current)))
             .ToList();
+    }
+
+    /// <summary>The window the taskbar shows: the chosen length (or the nearest a provider has), and across
+    /// Antigravity's model groups the one with least remaining, sooner reset first on a tie.</summary>
+    internal static QuotaWindow? ForStrip(IReadOnlyList<QuotaWindow> windows, bool preferLongWindow)
+    {
+        if (windows.Count == 0) { return null; }
+        var pool = windows.Where(w => preferLongWindow ? w.Latest.WindowDurationMins >= 1_440 : w.Latest.WindowDurationMins < 1_440).ToList();
+        if (pool.Count == 0) { pool = windows.ToList(); }
+        var target = preferLongWindow ? pool.Max(w => w.Latest.WindowDurationMins) : pool.Min(w => w.Latest.WindowDurationMins);
+        return windows.Select((window, index) => (Window: window, Index: index))
+            .Where(item => item.Window.Latest.WindowDurationMins == target)
+            .OrderBy(item => item.Window.Latest.RemainingPercent)
+            .ThenBy(item => item.Window.Latest.ResetAt)
+            .ThenBy(item => item.Index)
+            .First().Window;
     }
 }
 
@@ -248,9 +299,8 @@ internal static class Forecast
         {
             var choice = settings.For(provider.Key);
             if (!choice.Enabled || !choice.OnStrip) { continue; }
-            var windows = QuotaWindow.For(provider.Key, snapshots);
-            if (windows.Count == 0) { continue; }
-            var window = settings.StripShowsLongWindow ? windows[^1] : windows[0];
+            var windows = QuotaWindow.For(provider.Key, snapshots, includePartnerGroups: true);
+            if (QuotaWindow.ForStrip(windows, settings.StripShowsLongWindow) is not { } window) { continue; }
             parts.Add($"{provider.ShortName} {settings.Meter(window.Latest.UsedPercent):0}%");
         }
         var text = parts.Count == 0 ? "ReserveGauge" : $"{(settings.ShowRemaining ? "Left" : "Used")}: {string.Join(" · ", parts)}";
@@ -270,7 +320,7 @@ internal static class History
             using var lease = QuotaHistoryFile.TryLock(path);
             if (lease is null) { return; }
             var recent = new List<(DateTimeOffset At, string Line)>();
-            var hourly = new Dictionary<(string, double, long), (DateTimeOffset At, string Line)>();
+            var hourly = new Dictionary<(string, string, double, long), (DateTimeOffset At, string Line)>();
             (DateTimeOffset At, bool Locked)? bridge = null;
             var read = 0;
             using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
@@ -291,7 +341,8 @@ internal static class History
                     var age = now - reading.Timestamp;
                     if (age <= TimeSpan.FromDays(2)) { recent.Add((reading.Timestamp, line)); continue; }
                     if (age > TimeSpan.FromDays(14)) { continue; }
-                    var slot = (reading.Provider, reading.WindowDurationMins, reading.Timestamp.ToUnixTimeSeconds() / 3600);
+                    // Each Antigravity model group keeps its own hourly reading.
+                    var slot = (reading.Provider, reading.LimitId ?? "", reading.WindowDurationMins, reading.Timestamp.ToUnixTimeSeconds() / 3600);
                     if (!hourly.TryGetValue(slot, out var kept) || reading.Timestamp >= kept.At) { hourly[slot] = (reading.Timestamp, line); }
                 }
             }
@@ -335,26 +386,45 @@ internal static class SnapshotReader
         return fallback ?? [];
     }
 
-    /// <summary>Null for anything that is not a complete reading from a known provider.</summary>
+    /// <summary>Null for anything that is not a complete reading from a known provider. Model groups are read for
+    /// Antigravity only: Claude's status-line bridge also writes a limit id, and its readings must stay one series
+    /// with the account readings.</summary>
     internal static Snapshot? Parse(string line)
     {
         try
         {
             using var document = JsonDocument.Parse(line);
             var root = document.RootElement;
-            return root.ValueKind == JsonValueKind.Object
+            if (!(root.ValueKind == JsonValueKind.Object
                 && Text(root, "provider") is { } provider && ProviderInfo.All.Any(p => p.Key == provider)
                 && DateTimeOffset.TryParse(Text(root, "timestamp"), out var timestamp)
                 && DateTimeOffset.TryParse(Text(root, "resetAt"), out var resetAt)
                 && Number(root, "usedPercent") is >= 0 and <= 100 and { } used
                 && Number(root, "remainingPercent") is >= 0 and <= 100 and { } remaining
-                && Number(root, "windowDurationMins") is > 0 and { } duration && double.IsFinite(duration)
-                ? new Snapshot(provider, timestamp, resetAt, used, remaining, duration, Windows(root, "reportedWindows"),
-                    Text(root, "source") == "claude.statusline" ? Number(root, "historyLock") == 1 : null, Windows(root, "idleWindows"),
-                    Text(root, "sourceConfidence") == "low")
-                : null;
+                && Number(root, "windowDurationMins") is > 0 and { } duration && double.IsFinite(duration))) { return null; }
+            var grouped = provider == "gemini";
+            return new Snapshot(provider, timestamp, resetAt, used, remaining, duration, Windows(root, "reportedWindows"),
+                Text(root, "source") == "claude.statusline" ? Number(root, "historyLock") == 1 : null, Windows(root, "idleWindows"),
+                Text(root, "sourceConfidence") == "low",
+                grouped ? Trimmed(root, "limitId") : null,
+                grouped && Trimmed(root, "limitName") is { } name ? AntigravityGroup.DisplayName(name) : null,
+                grouped ? Series(root) : null);
         }
         catch (JsonException) { return null; }
+
+        static string? Trimmed(JsonElement root, string name) => Text(root, name)?.Trim() is { Length: > 0 } text ? text : null;
+
+        static string[]? Series(JsonElement root)
+        {
+            if (!root.TryGetProperty("reportedSeries", out var value) || value.ValueKind != JsonValueKind.Array) { return null; }
+            var series = new List<string>();
+            foreach (var entry in value.EnumerateArray())
+            {
+                if (entry.ValueKind != JsonValueKind.String || entry.GetString() is not { Length: > 0 } key) { return null; }
+                series.Add(key);
+            }
+            return series.Count == 0 ? null : series.ToArray();
+        }
 
         static double[]? Windows(JsonElement root, string name)
         {

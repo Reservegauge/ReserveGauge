@@ -25,9 +25,12 @@ internal static class ForecastBacktest
         var errors = new Dictionary<(string, double, string), List<double>>();
         var windows = new Dictionary<(string, double, string), HashSet<DateTimeOffset>>();
         var completed = 0;
-        foreach (var group in sorted.GroupBy(s => (s.Provider, s.WindowDurationMins)))
+        // Each Antigravity model group is scored on its own history, under its own name.
+        foreach (var group in sorted.GroupBy(s => (s.Provider, LimitId: s.LimitId ?? "", s.WindowDurationMins)))
         {
             var history = group.ToList();
+            var provider = group.Key.LimitId.Length == 0 ? group.Key.Provider
+                : $"{group.Key.Provider} ({history.LastOrDefault(s => s.LimitName is not null)?.LimitName ?? group.Key.LimitId})";
             foreach (var series in Split(history).Where(series => series[^1].ResetAt <= now))
             {
                 completed++;
@@ -49,7 +52,7 @@ internal static class ForecastBacktest
                     foreach (var (method, projected) in projections)
                     {
                         if (projected is not { } p || !double.IsFinite(p)) { continue; }
-                        var key = (group.Key.Provider, group.Key.WindowDurationMins, method);
+                        var key = (provider, group.Key.WindowDurationMins, method);
                         (errors.TryGetValue(key, out var list) ? list : errors[key] = []).Add(actual - Math.Min(100, p));
                         (windows.TryGetValue(key, out var set) ? set : windows[key] = []).Add(reset);
                     }

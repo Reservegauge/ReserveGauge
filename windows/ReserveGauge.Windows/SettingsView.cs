@@ -50,6 +50,12 @@ internal static class SettingsView
                 Centred(Theme.Check("", $"Show {provider.Name} on the taskbar", choice.OnStrip, on => { choice.OnStrip = on; changed(false); }))));
         }
         if (enabled.Count == 0) { display.Children.Add(Theme.Label("Switch a provider on above.", 11, Theme.Tertiary)); }
+        if (settings.For("gemini").Enabled)
+        {
+            display.Children.Add(Theme.Check("Show Claude and GPT in the Antigravity card", "Show Claude and GPT in the Antigravity card", settings.ShowAntigravityPartnerModels,
+                on => { settings.ShowAntigravityPartnerModels = on; changed(false); }));
+            display.Children.Add(Note("Controls the dashboard card, forecasts and alerts. The taskbar still uses the lowest active quota."));
+        }
         display.Children.Add(Rule());
         display.Children.Add(Gap(Theme.Label("Taskbar preview", 12, Theme.Secondary), 0, 6));
         display.Children.Add(new Border { Background = Theme.Track, CornerRadius = new CornerRadius(8), Height = 44, HorizontalAlignment = System.Windows.HorizontalAlignment.Left, Padding = new Thickness(4, 0, 4, 0), Child = StripWindow.Cells(snapshots, size: settings.StripSize) });
@@ -63,7 +69,12 @@ internal static class SettingsView
         windows.Children.Add(Theme.Segment("Weekly", "window", settings.StripShowsLongWindow, () => { settings.StripShowsLongWindow = true; changed(false); }));
         windows.Children.Add(Theme.Segment("Session (5h)", "window", !settings.StripShowsLongWindow, () => { settings.StripShowsLongWindow = false; changed(false); }));
         display.Children.Add(windows);
-        display.Children.Add(Gap(Theme.Label("Providers without the chosen window show the one they have.", 11, Theme.Tertiary), 5, 10));
+        display.Children.Add(Gap(Theme.Label("Providers without the chosen window show the one they have.", 11, Theme.Tertiary), 5,
+            settings.For("gemini") is { Enabled: true, OnStrip: true } ? 0 : 10));
+        if (settings.For("gemini") is { Enabled: true, OnStrip: true })
+        {
+            display.Children.Add(Gap(Theme.Label("For each window, Antigravity uses the lowest quota remaining across model groups.", 11, Theme.Tertiary), 3, 10));
+        }
         display.Children.Add(Theme.Check("Show quota remaining", "Show quota remaining", settings.ShowRemaining, on => { settings.ShowRemaining = on; changed(false); }));
         display.Children.Add(Theme.Check("Show activity on the taskbar", "Show activity on the taskbar", settings.TaskbarActivity, on => { settings.TaskbarActivity = on; changed(false); }));
         display.Children.Add(Note("Colour rises through the provider marks on the taskbar while their agents work. Off keeps the marks still."));

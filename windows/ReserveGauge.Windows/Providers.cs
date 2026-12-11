@@ -1,8 +1,11 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace ReserveGauge.Windows;
 
@@ -134,8 +137,8 @@ internal static class ProviderFetcher
         catch (Exception exception) when (exception is KeyNotFoundException or FormatException or InvalidOperationException or ArgumentNullException) { return ([], "Grok billing could not be read."); }
     }
 
-    /// <summary>Uses the official `agy usage --json` command, as the Mac app does. One reading per
-    /// window: the model group with the least remaining.</summary>
+    /// <summary>Uses the official `agy usage --json` command, as the Mac app does. One reading per model group
+    /// and window, so each group keeps its own history and forecast.</summary>
     internal static async Task<(List<Snapshot> Snapshots, string Status)> FetchGeminiAsync()
     {
         var cli = ResolveAntigravity();
@@ -148,29 +151,61 @@ internal static class ProviderFetcher
         try
         {
             using var document = JsonDocument.Parse(output);
-            var root = document.RootElement;
-            if (root.GetProperty("status").GetString() != "SUCCESS" || root.GetProperty("num_turns").GetInt32() != 0) { return ([], "Gemini quota reply was not a quota report."); }
-            var now = DateTimeOffset.UtcNow;
-            var buckets = root.GetProperty("command").GetProperty("data").GetProperty("groups").EnumerateArray()
-                .SelectMany(group => group.GetProperty("buckets").EnumerateArray())
-                .Select(bucket => (
-                    Window: bucket.GetProperty("window").GetString(),
-                    Remaining: bucket.TryGetProperty("remaining_fraction", out var f) && f.ValueKind == JsonValueKind.Number ? f.GetDouble() : -1,
-                    Reset: bucket.TryGetProperty("reset_time", out var r) && r.ValueKind == JsonValueKind.String && DateTimeOffset.TryParse(r.GetString(), out var parsed) ? parsed : (DateTimeOffset?)null))
-                .Where(b => b.Remaining is >= 0 and <= 1 && b.Reset is { } reset && reset > now)
-                .ToList();
-            var snapshots = new List<Snapshot>();
-            foreach (var (window, minutes) in new[] { ("5h", 300d), ("weekly", 10_080d) })
-            {
-                var matching = buckets.Where(b => b.Window == window).OrderBy(b => b.Remaining).ThenBy(b => b.Reset is null).ToList();
-                if (matching.Count == 0) { continue; }
-                var lowest = matching[0];
-                var used = (1 - lowest.Remaining) * 100;
-                snapshots.Add(new Snapshot("gemini", now, lowest.Reset!.Value, used, 100 - used, minutes));
-            }
-            return snapshots.Count == 0 ? ([], "Antigravity reported no quota for this account.") : (snapshots, "ok");
+            return ParseGeminiUsage(document.RootElement, DateTimeOffset.UtcNow);
         }
-        catch (Exception exception) when (exception is JsonException or KeyNotFoundException or InvalidOperationException or FormatException) { return ([], "Gemini quota reply was unreadable."); }
+        catch (JsonException) { return ([], "Gemini quota reply was unreadable."); }
+    }
+
+    private static readonly (string Key, double Minutes)[] GeminiWindows = [("5h", 300d), ("weekly", 10_080d)];
+
+    /// <summary>Modelled on the Mac's AntigravityUsage.parse; unlike the Mac, duplicate names are compared by generated id and a copy only counts once it yields an active window.</summary>
+    internal static (List<Snapshot> Snapshots, string Status) ParseGeminiUsage(JsonElement root, DateTimeOffset now)
+    {
+        if (root.ValueKind != JsonValueKind.Object
+            || !root.TryGetProperty("status", out var status) || status.ValueKind != JsonValueKind.String || status.GetString() != "SUCCESS"
+            || !root.TryGetProperty("num_turns", out var turns) || turns.ValueKind != JsonValueKind.Number || !turns.TryGetInt32(out var count) || count != 0)
+        {
+            return ([], "Gemini quota reply was not a quota report.");
+        }
+        var snapshots = new List<Snapshot>();
+        var sawExpiredBucket = false;
+        if (Child(root, "command") is { } command && Child(command, "data") is { } data
+            && data.TryGetProperty("groups", out var groups) && groups.ValueKind == JsonValueKind.Array)
+        {
+            var seenGroups = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var group in groups.EnumerateArray())
+            {
+                if (group.ValueKind != JsonValueKind.Object
+                    || !group.TryGetProperty("name", out var named) || named.ValueKind != JsonValueKind.String
+                    || named.GetString() is not { } rawName || string.IsNullOrWhiteSpace(rawName)) { continue; }
+                var limitId = AntigravityGroup.LimitId(rawName);
+                // A repeated name is skipped only once an earlier copy gave a usable window.
+                if (seenGroups.Contains(limitId)) { continue; }
+                if (!group.TryGetProperty("buckets", out var buckets) || buckets.ValueKind != JsonValueKind.Array) { continue; }
+                var before = snapshots.Count;
+                var displayName = AntigravityGroup.DisplayName(rawName);
+                foreach (var (windowKey, minutes) in GeminiWindows)
+                {
+                    var matching = buckets.EnumerateArray().Where(bucket => bucket.ValueKind == JsonValueKind.Object
+                        && bucket.TryGetProperty("window", out var window) && window.ValueKind == JsonValueKind.String && window.GetString() == windowKey).ToList();
+                    if (matching.Count != 1) { continue; }
+                    var bucket = matching[0];
+                    if (!bucket.TryGetProperty("remaining_fraction", out var fraction) || fraction.ValueKind != JsonValueKind.Number
+                        || !fraction.TryGetDouble(out var remaining) || !double.IsFinite(remaining) || remaining is < 0 or > 1
+                        || !bucket.TryGetProperty("reset_time", out var resetTime) || resetTime.ValueKind != JsonValueKind.String
+                        || !DateTimeOffset.TryParse(resetTime.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var reset)) { continue; }
+                    if (reset <= now) { sawExpiredBucket = true; continue; }
+                    var used = Math.Clamp((1 - remaining) * 100, 0, 100);
+                    snapshots.Add(new Snapshot("gemini", now, reset, used, 100 - used, minutes, LimitId: limitId, LimitName: displayName));
+                }
+                if (snapshots.Count > before) { seenGroups.Add(limitId); }
+            }
+        }
+        if (snapshots.Count > 0) { return (snapshots, "ok"); }
+        return ([], sawExpiredBucket ? "Awaiting quota refresh." : "Antigravity reported no quota for this account.");
+
+        static JsonElement? Child(JsonElement parent, string name) =>
+            parent.ValueKind == JsonValueKind.Object && parent.TryGetProperty(name, out var child) && child.ValueKind == JsonValueKind.Object ? child : null;
     }
 
     private static string? ResolveAntigravity()
@@ -212,11 +247,55 @@ internal static class ProviderFetcher
         catch (Exception exception) when (exception is System.ComponentModel.Win32Exception or IOException or InvalidOperationException) { return null; }
     }
 
+    /// <summary>Every reading carries the windows of its report. Model-grouped reports also name each group and window
+    /// they hold, in payload order, so a retired group drops out at once. Absent optional fields are left out.</summary>
     internal static void AppendReport(string path, List<Snapshot> snapshots)
     {
         var windows = snapshots.Select(snapshot => snapshot.WindowDurationMins).Distinct().ToArray();
-        var options = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+        var series = snapshots.Any(snapshot => snapshot.LimitId is { Length: > 0 })
+            ? snapshots.Select(snapshot => snapshot.SeriesKey).Distinct(StringComparer.Ordinal).ToArray()
+            : null;
+        var options = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
         QuotaHistoryFile.Append(path, snapshots.Select(snapshot =>
-            JsonSerializer.Serialize(snapshot with { ReportedWindows = windows }, options)));
+            JsonSerializer.Serialize(snapshot with { ReportedWindows = windows, ReportedSeries = series }, options)));
+    }
+}
+
+/// <summary>Antigravity's model groups. Their names match the Mac's; the "antigravity:" ids are this app's own keys
+/// for each group's history.</summary>
+internal static class AntigravityGroup
+{
+    internal const string PartnerId = "antigravity:claude-and-gpt-models";
+    internal const string PartnerName = "Claude and GPT in Antigravity";
+    internal const string PartnerShortName = "Claude & GPT";
+
+    /// <summary>A stable id from the group's name: "Gemini Models" is "antigravity:gemini-models".</summary>
+    internal static string LimitId(string name)
+    {
+        var lower = name.Trim().ToLowerInvariant();
+        var slug = new StringBuilder();
+        foreach (var c in lower)
+        {
+            if (char.IsAsciiLetterOrDigit(c)) { slug.Append(c); }
+            else if (slug.Length > 0 && slug[^1] != '-') { slug.Append('-'); }
+        }
+        var id = slug.ToString().Trim('-');
+        return "antigravity:" + (id.Length > 0 ? id : "group-" + Convert.ToHexString(Encoding.UTF8.GetBytes(lower)).ToLowerInvariant());
+    }
+
+    /// <summary>The Claude and GPT models Antigravity offers alongside Gemini.</summary>
+    internal static bool IsPartner(string? limitId, string? limitName) =>
+        string.Equals(limitId, PartnerId, StringComparison.OrdinalIgnoreCase)
+        || limitName?.Trim() is { } name && (string.Equals(name, "Claude and GPT models", StringComparison.OrdinalIgnoreCase) || string.Equals(name, PartnerName, StringComparison.OrdinalIgnoreCase));
+
+    internal static string DisplayName(string name) => IsPartner(null, name) ? PartnerName : name.Trim();
+
+    /// <summary>A label short enough for a pill.</summary>
+    internal static string ShortName(string? limitName, string? limitId)
+    {
+        if (IsPartner(limitId, limitName)) { return PartnerShortName; }
+        if (string.Equals(limitName?.Trim(), "Gemini Models", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(limitId, "antigravity:gemini-models", StringComparison.OrdinalIgnoreCase)) { return "Gemini"; }
+        return limitName is { } name && !string.IsNullOrWhiteSpace(name) ? DisplayName(name) : limitId ?? "";
     }
 }

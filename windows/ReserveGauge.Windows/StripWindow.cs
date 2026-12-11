@@ -140,8 +140,11 @@ public sealed class StripWindow : Window
         var row = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
         foreach (var provider in Shown(settings, snapshots))
         {
-            var windows = QuotaWindow.For(provider.Key, snapshots);
-            var latest = windows.Count == 0 ? null : (settings.StripShowsLongWindow ? windows[^1] : windows[0]).Latest;
+            // The taskbar watches every Antigravity model group, partner models included, and shows the lowest.
+            var windows = QuotaWindow.For(provider.Key, snapshots, includePartnerGroups: true);
+            var latest = QuotaWindow.ForStrip(windows, settings.StripShowsLongWindow)?.Latest;
+            var named = latest?.LimitName is { Length: > 0 } && windows.Select(w => w.Latest.LimitId).Distinct().Count() > 1
+                ? AntigravityGroup.ShortName(latest.LimitName, latest.LimitId) : null;
             var window = latest?.WindowLabel switch { null => "Usage", "7d" => "Weekly", "5h" => "Session", var other => other };
             var reset = latest is null ? null : DashboardWindow.Span(latest.ResetAt - DateTimeOffset.UtcNow);
             var number = latest is null ? "—" : $"{settings.Meter(latest.UsedPercent):0}";
@@ -154,7 +157,9 @@ public sealed class StripWindow : Window
                 _ => (latest is null ? percent : $"{percent} {settings.Noun}", reset is null ? window : $"{window} · {reset}"),
             };
             // The smaller looks move what they leave out into the tooltip.
-            var tip = latest is null || size is StripSize.Full or StripSize.Auto ? provider.Name : $"{provider.Name}: {percent} {settings.Noun} · {window} · {reset}";
+            var tip = latest is null || size is StripSize.Full or StripSize.Auto
+                ? named is null ? provider.Name : $"{provider.Name} · {named}"
+                : $"{provider.Name}{(named is null ? "" : $" ({named})")}: {percent} {settings.Noun} · {window} · {reset}";
             // As on the Mac's menu bar, a mark takes its colour, and the rising tide, only while that provider's agents work.
             var activity = AgentActivity.For(provider.Key);
             // "Show activity on the taskbar" off keeps every mark still and neutral, as the Mac's menu bar setting.

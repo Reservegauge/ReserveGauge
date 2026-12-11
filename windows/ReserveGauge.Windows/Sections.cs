@@ -47,14 +47,20 @@ internal static class Recommendations
     internal static List<Advice> For(IReadOnlyList<(ProviderInfo Provider, IReadOnlyList<QuotaWindow> Windows)> cards, DateTimeOffset now)
     {
         var items = new List<Advice>();
-        var sessions = new List<(string Name, QuotaWindow Window)>();
+        var sessions = new List<(string Key, string Name, QuotaWindow Window)>();
         foreach (var (provider, windows) in cards)
         {
-            var name = provider.Name;
-            var session = windows.FirstOrDefault(w => w.Latest.WindowDurationMins < 1_440);
-            var longest = windows.LastOrDefault(w => w.Latest.WindowDurationMins >= 1_440);
+            var groupCount = windows.Where(w => w.Latest.LimitId is not null).Select(w => w.Latest.LimitId).Distinct().Count();
+            // With several Antigravity model groups, the advice names the group it is about.
+            string NameFor(QuotaWindow window) => (groupCount > 1 || window.Latest.IsPartnerGroup) && window.Latest.LimitName is { Length: > 0 }
+                ? $"{provider.Name} ({AntigravityGroup.ShortName(window.Latest.LimitName, window.Latest.LimitId)})" : provider.Name;
+            var shorts = windows.Where(w => w.Latest.WindowDurationMins < 1_440).ToList();
+            var longs = windows.Where(w => w.Latest.WindowDurationMins >= 1_440).ToList();
+            var session = shorts.Any(w => w.Latest.LimitId is not null) ? MostUrgent(shorts) : shorts.FirstOrDefault();
+            var longest = longs.Any(w => w.Latest.LimitId is not null) ? MostUrgent(longs) : longs.LastOrDefault();
             if (longest is { } week)
             {
+                var name = NameFor(week);
                 var period = week.Latest.WindowDurationMins >= 28 * 1_440 ? "monthly" : "weekly";
                 var left = week.Forecast.ProjectedUsed is { } used ? $"{Math.Max(0, 100 - used):0}%" : null;
                 switch (week.Forecast.Status)
@@ -75,7 +81,8 @@ internal static class Recommendations
             }
             if (session is { } five)
             {
-                sessions.Add((name, five));
+                var name = NameFor(five);
+                sessions.Add((provider.Key, provider.Name, five));
                 var message = five.Forecast.Status switch
                 {
                     PaceStatus.Watch => $"{name} is near its 5h cap. Lower effort for routine edits.",
@@ -91,7 +98,7 @@ internal static class Recommendations
         {
             var best = sessions.MaxBy(s => s.Window.Latest.RemainingPercent);
             var trouble = sessions.Where(s => s.Window.Forecast.Status >= PaceStatus.Risky).MaxBy(s => s.Window.Forecast.Status);
-            if (best.Name != trouble.Name && best.Window.Latest.RemainingPercent - trouble.Window.Latest.RemainingPercent > 15)
+            if (best.Key != trouble.Key && best.Window.Latest.RemainingPercent - trouble.Window.Latest.RemainingPercent > 15)
             {
                 items.Add(new(PaceStatus.Safe, best.Name, $"{best.Name} has more headroom right now. Consider it for routine edits.", null));
             }
@@ -99,6 +106,14 @@ internal static class Recommendations
         // Stable: equal severities keep provider order.
         return items.Select((item, index) => (item, index)).OrderByDescending(x => x.item.Status).ThenBy(x => x.index).Select(x => x.item).ToList();
     }
+
+    /// <summary>The window most in need of attention, ranked as the forecast card's auto focus ranks them.</summary>
+    private static QuotaWindow? MostUrgent(IEnumerable<QuotaWindow> windows) => windows
+        .OrderByDescending(w => w.Forecast.Status == PaceStatus.Limited)
+        .ThenBy(w => Forecast.RunOutAt(w) ?? DateTimeOffset.MaxValue)
+        .ThenByDescending(w => w.Forecast.ProjectedUsed ?? -1)
+        .ThenByDescending(w => w.Latest.UsedPercent)
+        .FirstOrDefault();
 
     /// <summary>Advice sharing a status and an action merges into one line naming every provider it applies to.</summary>
     internal static List<(string Title, string Body)> Grouped(IEnumerable<Advice> advice) =>

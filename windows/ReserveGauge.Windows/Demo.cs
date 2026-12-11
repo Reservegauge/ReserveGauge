@@ -9,8 +9,16 @@ internal static class Demo
         .. Session("codex", now, used: 22, resetInMinutes: 200), .. Long("codex", now, used: 34, days: 7, elapsedDays: 3.2),
         .. Session("claude", now, used: 28, resetInMinutes: 168), .. Long("claude", now, used: 41, days: 7, elapsedDays: 3.4),
         .. Long("grok", now, used: 11, days: 30, elapsedDays: 6),
-        .. Session("gemini", now, used: 15, resetInMinutes: 230), .. Long("gemini", now, used: 26, days: 7, elapsedDays: 2.5),
+        // Antigravity's two model groups, as its CLI reports them. Claude and GPT shows once partner models are switched on.
+        // Gemini Models has least left in both windows, so the taskbar (which watches every group) shows the same group as
+        // the card. Both stay on pace, so the forecast opens on Claude. Each week opened over three days ago, with readings
+        // far enough apart that both forecast from their usual pattern.
+        .. Session("gemini", now, used: 17, resetInMinutes: 230, Gemini, "Gemini Models"), .. Long("gemini", now, used: 27, days: 7, elapsedDays: 3.1, Gemini, "Gemini Models"),
+        .. Session("gemini", now, used: 12, resetInMinutes: 185, AntigravityGroup.PartnerId, AntigravityGroup.PartnerName),
+        .. Long("gemini", now, used: 21, days: 7, elapsedDays: 3.2, AntigravityGroup.PartnerId, AntigravityGroup.PartnerName),
     ];
+
+    private const string Gemini = "antigravity:gemini-models";
 
     /// <summary>The Mac's demo agents, as the owner asked: Codex running two, Claude Code one, Gemini just finished.</summary>
     internal static AgentActivity.Reading Agent(string provider) => provider switch
@@ -39,7 +47,7 @@ internal static class Demo
     }
 
     /// <summary>A five-hour window: 13 readings over the last two hours, easing up to the current figure.</summary>
-    private static IEnumerable<Snapshot> Session(string provider, DateTimeOffset now, double used, double resetInMinutes)
+    private static IEnumerable<Snapshot> Session(string provider, DateTimeOffset now, double used, double resetInMinutes, string? limitId = null, string? limitName = null)
     {
         var reset = now.AddMinutes(resetInMinutes);
         var span = Math.Min(300 - resetInMinutes, 120);
@@ -47,19 +55,19 @@ internal static class Demo
         {
             var share = i / 12.0;
             var value = Math.Round(used * Math.Pow(share, 0.78), 1);
-            yield return new(provider, now.AddMinutes(-span * (1 - share)), reset, value, 100 - value, 300);
+            yield return new(provider, now.AddMinutes(-span * (1 - share)), reset, value, 100 - value, 300, LimitId: limitId, LimitName: limitName);
         }
     }
 
     /// <summary>A weekly or monthly window: ten readings spread evenly since it opened, rising steadily.</summary>
-    private static IEnumerable<Snapshot> Long(string provider, DateTimeOffset now, double used, int days, double elapsedDays)
+    private static IEnumerable<Snapshot> Long(string provider, DateTimeOffset now, double used, int days, double elapsedDays, string? limitId = null, string? limitName = null)
     {
         var reset = now.AddDays(days - elapsedDays);
         for (var i = 0; i < 10; i++)
         {
             var share = i / 9.0;
             var value = Math.Round(used * share, 1);
-            yield return new(provider, now.AddDays(-elapsedDays * (1 - share)), reset, value, 100 - value, days * 1_440.0);
+            yield return new(provider, now.AddDays(-elapsedDays * (1 - share)), reset, value, 100 - value, days * 1_440.0, LimitId: limitId, LimitName: limitName);
         }
     }
 }

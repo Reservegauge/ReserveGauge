@@ -18,8 +18,12 @@ public sealed class DashboardWindow : Window
     private readonly Alerts alerts = Alerts.Default();
     private readonly Dictionary<string, string> notes = new();
     private readonly Dictionary<string, DateTimeOffset> lastRead = new();
-    private bool showingSettings, refreshing;
+    private bool showingSettings;
+    private readonly RefreshGate refresh = new();
     private ForecastFocus? focus;
+    /// <summary>Moves on when the history is cleared, so a reply that Read was awaiting is not appended
+    /// afterwards. The Codex probe writes its own file in a separate process and is not covered by this.</summary>
+    private int historyGeneration;
 
     private static readonly Lazy<Media.Imaging.BitmapImage> AppIcon = new(() =>
     {
@@ -118,11 +122,12 @@ public sealed class DashboardWindow : Window
     /// <summary>Codex every call; Claude and Gemini at most every 5 minutes (Claude's endpoint rate-limits); Grok every 30 minutes.</summary>
     public async Task RefreshAsync(bool force = false)
     {
-        if (refreshing) { return; }
+        if (refresh.Running) { return; }
         // Demo mode polls nothing and writes nothing: its readings are generated on each read.
         if (AppSettings.Current.DemoMode) { CheckAlerts(); if (showingSettings || !IsVisible) { Publish(); } else { Render(); } return; }
-        refreshing = true;
+        refresh.Start();
         status.Text = "Refreshing…";
+        (bool RunFollowUp, bool PublishCurrent) finished;
         try
         {
             await Read("codex", TimeSpan.Zero, force, async () =>
@@ -136,7 +141,15 @@ public sealed class DashboardWindow : Window
             History.Compact(snapshotsPath, DateTimeOffset.UtcNow);
             status.Text = $"Updated {DateTime.Now:HH:mm}";
         }
-        finally { refreshing = false; }
+        finally
+        {
+            finished = refresh.Finish();
+            // The history was reset mid-refresh: what this run read may be gone, so read again before showing anything.
+            // Not forced: the reset cleared lastRead, so each provider not read since then is read now and one already
+            // read since is not asked twice (Claude's endpoint rate-limits).
+            if (finished.RunFollowUp) { _ = RefreshAsync(); }
+        }
+        if (!finished.PublishCurrent) { return; }
         CheckAlerts();
         // Rebuilding the settings page mid-use would move focus, so only the strip updates there.
         // Closed, only the strip and tray need the new readings: rebuilding the page would also rescan this PC's
@@ -150,10 +163,12 @@ public sealed class DashboardWindow : Window
         var now = DateTimeOffset.UtcNow;
         if (!force && lastRead.TryGetValue(provider, out var last) && now - last < every) { return; }
         lastRead[provider] = now;
+        var generation = historyGeneration;
         try
         {
             var (snapshots, message) = await fetch();
-            if (snapshots.Count > 0 && AppSettings.Current.For(provider).Enabled)
+            // A slow reply must not bring back cleared history, write during demo mode or after its provider was switched off.
+            if (snapshots.Count > 0 && CanPersist(generation, historyGeneration, AppSettings.Current.DemoMode, AppSettings.Current.For(provider).Enabled))
             {
                 ProviderFetcher.AppendReport(snapshotsPath, snapshots);
                 message = "";
@@ -166,6 +181,11 @@ public sealed class DashboardWindow : Window
             notes[provider] = "Quota refresh could not complete. Try again.";
         }
     }
+
+    /// <summary>A fetched reply is written only if the history was not reset while it was awaited, demo mode is off and
+    /// its provider is still switched on.</summary>
+    internal static bool CanPersist(int capturedGeneration, int currentGeneration, bool demoMode, bool providerEnabled) =>
+        capturedGeneration == currentGeneration && !demoMode && providerEnabled;
 
     /// <summary>Runs every refresh, about once a minute, which is also how soon a reset reminder goes after its reset.</summary>
     private void CheckAlerts()
@@ -207,7 +227,12 @@ public sealed class DashboardWindow : Window
     internal bool ResetHistory()
     {
         if (AppSettings.Current.DemoMode || !HistoryTools.ResetHistory(snapshotsPath)) { return false; }
-        _ = RefreshAsync(force: true);
+        historyGeneration++;
+        // Read every provider again now, rather than waiting out their polling intervals, and drop the cached readings.
+        lastRead.Clear();
+        snapshotsStamp = default;
+        cachedSnapshots = [];
+        if (refresh.Reset()) { _ = RefreshAsync(force: true); }
         return true;
     }
 
@@ -236,8 +261,13 @@ public sealed class DashboardWindow : Window
             var shown = ProviderInfo.All.Where(p => settings.For(p.Key) is { Enabled: true, OnDashboard: true }).ToList();
             // Live agents sit above usage, as on the Mac.
             if (shown.Count > 0 && settings.Shows("agents")) { agents.Show(shown); body.Children.Add(agents); }
-            var cards = shown.Select(p => (Provider: p, Windows: QuotaWindow.For(p.Key, snapshots))).ToList();
-            foreach (var (provider, windows) in cards) { body.Children.Add(ProviderCard(provider, windows, snapshots.Any(s => s.Provider == provider.Key))); }
+            var cards = shown.Select(p => (Provider: p, Windows: QuotaWindow.For(p.Key, snapshots, includePartnerGroups: settings.ShowAntigravityPartnerModels))).ToList();
+            foreach (var (provider, windows) in cards)
+            {
+                var onlyHiddenPartnerGroups = provider.Key == "gemini" && windows.Count == 0 && !settings.ShowAntigravityPartnerModels
+                    && QuotaWindow.For("gemini", snapshots, includePartnerGroups: true).Count > 0;
+                body.Children.Add(ProviderCard(provider, windows, snapshots.Any(s => s.Provider == provider.Key), onlyHiddenPartnerGroups));
+            }
             if (cards.Any(card => card.Windows.Count > 0))
             {
                 if (settings.Shows("forecast")) { body.Children.Add(ForecastCard.Build(cards, snapshots, focus, Focus)); }
@@ -367,7 +397,7 @@ public sealed class DashboardWindow : Window
         return button;
     }
 
-    private Border ProviderCard(ProviderInfo provider, IReadOnlyList<QuotaWindow> windows, bool hasHistory)
+    private Border ProviderCard(ProviderInfo provider, IReadOnlyList<QuotaWindow> windows, bool hasHistory, bool onlyHiddenPartnerGroups = false)
     {
         var panel = new StackPanel();
         var top = new DockPanel();
@@ -397,12 +427,41 @@ public sealed class DashboardWindow : Window
         panel.Children.Add(top);
 
         if (notes.TryGetValue(provider.Key, out var note) && note.Length > 0) { panel.Children.Add(Spaced(Theme.Label(note, 11, Theme.Secondary), 8)); }
+        else if (onlyHiddenPartnerGroups) { panel.Children.Add(Spaced(Theme.Label("No quota reported for visible model groups.", 11, Theme.Secondary), 8)); }
         else if (windows.Count == 0) { panel.Children.Add(Spaced(Theme.Label(hasHistory ? "Awaiting quota refresh." : "Waiting for first reading.", 11, Theme.Secondary), 8)); }
+        if (windows.Any(w => w.Latest.LimitId is not null))
+        {
+            AddGroups(panel, windows, provider);
+            return Theme.CardOf(panel);
+        }
         var idle = windows.MaxBy(w => w.Latest.Timestamp)?.Latest.IdleWindows ?? [];
         foreach (var minutes in idle.Where(m => m < 1_440)) { AddIdleWindow(panel, minutes); }
         foreach (var window in windows) { AddWindow(panel, window, provider); }
         foreach (var minutes in idle.Where(m => m >= 1_440)) { AddIdleWindow(panel, minutes); }
         return Theme.CardOf(panel);
+    }
+
+    /// <summary>Antigravity's model groups, each under its own name, with its own status when there are several.</summary>
+    private static void AddGroups(StackPanel panel, IReadOnlyList<QuotaWindow> windows, ProviderInfo provider)
+    {
+        var groups = windows.GroupBy(w => w.Latest.LimitId ?? "").ToList();
+        foreach (var group in groups)
+        {
+            if (group != groups[0]) { panel.Children.Add(new Border { Height = 1, Background = Theme.Divider, Margin = new Thickness(0, 14, 0, 0) }); }
+            var heading = new DockPanel { Margin = new Thickness(0, 12, 0, 0) };
+            if (groups.Count > 1)
+            {
+                var status = Pill(group.Max(w => w.Forecast.Status), false);
+                DockPanel.SetDock(status, Dock.Right);
+                heading.Children.Add(status);
+            }
+            var name = group.First().Latest.LimitName ?? group.Key;
+            var title = Theme.Label(name, 11, Theme.Text, bold: true);
+            title.VerticalAlignment = VerticalAlignment.Center;
+            heading.Children.Add(title);
+            panel.Children.Add(heading);
+            foreach (var window in group) { AddWindow(panel, window, provider); }
+        }
     }
 
     private static void AddIdleWindow(StackPanel panel, double minutes)
@@ -541,4 +600,31 @@ public sealed class DashboardWindow : Window
     }
 
     internal static string Span(TimeSpan left) => Forecast.Span(left);
+}
+
+/// <summary>One refresh at a time. A history reset during a run queues a follow-up run, and the superseded run neither
+/// checks alerts nor shows its readings, since what it read may have been cleared.</summary>
+internal sealed class RefreshGate
+{
+    private bool pending;
+
+    internal bool Running { get; private set; }
+
+    internal void Start() => Running = true;
+
+    /// <summary>The history was reset: true to refresh now; false when a run is under way, which reruns once it finishes.</summary>
+    internal bool Reset()
+    {
+        if (!Running) { return true; }
+        pending = true;
+        return false;
+    }
+
+    internal (bool RunFollowUp, bool PublishCurrent) Finish()
+    {
+        Running = false;
+        var rerun = pending;
+        pending = false;
+        return (rerun, !rerun);
+    }
 }

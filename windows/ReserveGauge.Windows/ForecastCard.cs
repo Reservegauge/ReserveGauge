@@ -11,7 +11,8 @@ using Point = System.Windows.Point;
 namespace ReserveGauge.Windows;
 
 /// <summary>A window the person picked to look at in detail. Null means auto: the one most at risk.</summary>
-internal sealed record ForecastFocus(string Provider, double WindowMins);
+/// <param name="LimitId">The Antigravity model group, or null for a one-quota provider.</param>
+internal sealed record ForecastFocus(string Provider, double WindowMins, string? LimitId = null);
 
 internal enum PaceVerdict { Under, On, Over }
 
@@ -23,7 +24,8 @@ internal static class ForecastCard
     internal static (ProviderInfo Provider, QuotaWindow Window)? Pick(IReadOnlyList<(ProviderInfo Provider, IReadOnlyList<QuotaWindow> Windows)> shown, ForecastFocus? focus)
     {
         var all = shown.SelectMany(card => card.Windows.Select(window => (card.Provider, Window: window))).ToList();
-        if (focus is not null && all.FirstOrDefault(item => item.Provider.Key == focus.Provider && item.Window.Latest.WindowDurationMins == focus.WindowMins) is { Window: not null } pinned)
+        if (focus is not null && all.FirstOrDefault(item => item.Provider.Key == focus.Provider && item.Window.Latest.WindowDurationMins == focus.WindowMins
+                && (focus.LimitId is null || item.Window.Latest.LimitId == focus.LimitId)) is { Window: not null } pinned)
         {
             return pinned;
         }
@@ -37,11 +39,22 @@ internal static class ForecastCard
             .First();
     }
 
-    /// <summary>This window's readings only: a reading from before the last reset belongs to another window.</summary>
+    /// <summary>Where a provider's tab opens: its longest window, or with several model groups shown, the window most at risk across them.</summary>
+    internal static ForecastFocus TabTarget(ProviderInfo provider, IReadOnlyList<QuotaWindow> windows)
+    {
+        if (windows.Select(w => w.Latest.LimitId).Distinct().Count() > 1 && Pick([(provider, windows)], null) is { } preferred)
+        {
+            return new ForecastFocus(provider.Key, preferred.Window.Latest.WindowDurationMins, preferred.Window.Latest.LimitId);
+        }
+        var longest = windows[^1].Latest;
+        return new ForecastFocus(provider.Key, longest.WindowDurationMins, longest.LimitId);
+    }
+
+    /// <summary>This window's readings only: a reading from before the last reset, or of another model group, belongs to another window.</summary>
     internal static List<Snapshot> Series(QuotaWindow window, IEnumerable<Snapshot> snapshots)
     {
         var latest = window.Latest;
-        return snapshots.Where(s => s.Provider == latest.Provider && s.WindowDurationMins == latest.WindowDurationMins
+        return snapshots.Where(s => s.Provider == latest.Provider && s.LimitId == latest.LimitId && s.WindowDurationMins == latest.WindowDurationMins
                 && (s.ResetAt - latest.ResetAt).Duration() < TimeSpan.FromMinutes(10) && s.Timestamp <= latest.Timestamp)
             .OrderBy(s => s.Timestamp).ToList();
     }
@@ -74,8 +87,7 @@ internal static class ForecastCard
             {
                 var chosen = card.Provider.Key == provider.Key;
                 // Short names, so a logo and name fit a third of the card. Antigravity's strip name is still Gemini.
-                var tab = Theme.Segment(card.Provider.DashboardName, "forecast-provider", chosen,
-                    () => choose(new ForecastFocus(card.Provider.Key, card.Windows[^1].Latest.WindowDurationMins)));
+                var tab = Theme.Segment(card.Provider.DashboardName, "forecast-provider", chosen, () => choose(TabTarget(card.Provider, card.Windows)));
                 tab.Margin = new Thickness(0, 0, 4, 0);
                 var named = new StackPanel { Orientation = Orientation.Horizontal };
                 var mark = Logos.For(card.Provider.Key, light: false);
@@ -92,7 +104,10 @@ internal static class ForecastCard
         var header = new DockPanel();
         var picker = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         DockPanel.SetDock(picker, Dock.Right);
-        if (focus is null)
+        // A pin whose window has gone (a hidden or vanished model group) falls back to auto, and says so.
+        var isPinned = focus is not null && provider.Key == focus.Provider && latest.WindowDurationMins == focus.WindowMins
+            && (focus.LimitId is null || latest.LimitId == focus.LimitId);
+        if (!isPinned)
         {
             picker.Children.Add(Theme.Glyph("", 10, Theme.Accent));
             picker.Children.Add(Spaced(Theme.Label("Auto · most at risk", 10.5, Theme.Accent), 0, 4));
@@ -103,7 +118,9 @@ internal static class ForecastCard
             auto.ToolTip = "Follow the window most at risk";
             picker.Children.Add(auto);
         }
-        var windows = shown.First(card => card.Provider.Key == provider.Key).Windows;
+        var providerWindows = shown.First(card => card.Provider.Key == provider.Key).Windows;
+        // Window choices are for the model group on show, so two groups never list 5h and 7d twice.
+        var windows = providerWindows.Where(w => w.Latest.LimitId == latest.LimitId).ToList();
         if (windows.Count > 1)
         {
             var segments = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(8, 0, 0, 0) };
@@ -111,13 +128,38 @@ internal static class ForecastCard
             {
                 var mins = other.Latest.WindowDurationMins;
                 segments.Children.Add(Theme.Segment(other.Latest.WindowLabel, "forecast-window", mins == latest.WindowDurationMins,
-                    () => choose(new ForecastFocus(provider.Key, mins))));
+                    () => choose(new ForecastFocus(provider.Key, mins, latest.LimitId))));
             }
             picker.Children.Add(segments);
         }
         header.Children.Add(picker);
         header.Children.Add(Theme.Label($"{provider.Name} {LongName(latest.WindowDurationMins)}", 13, Theme.Text, bold: true));
         panel.Children.Add(header);
+
+        var groups = providerWindows.Where(w => w.Latest.LimitId is not null).GroupBy(w => w.Latest.LimitId!)
+            .Select(g => (LimitId: g.Key, LimitName: g.First().Latest.LimitName, Windows: (IReadOnlyList<QuotaWindow>)g.ToList())).ToList();
+        if (groups.Count > 1)
+        {
+            // Wraps rather than clips, however many model groups there are.
+            var pills = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
+            foreach (var group in groups)
+            {
+                var groupPill = Theme.Segment(AntigravityGroup.ShortName(group.LimitName, group.LimitId), "forecast-group", group.LimitId == latest.LimitId, () =>
+                {
+                    var target = group.Windows.FirstOrDefault(w => w.Latest.WindowDurationMins == latest.WindowDurationMins)
+                        ?? Pick([(provider, group.Windows)], null)?.Window;
+                    if (target is not null) { choose(new ForecastFocus(provider.Key, target.Latest.WindowDurationMins, target.Latest.LimitId)); }
+                });
+                groupPill.ToolTip = group.LimitName ?? group.LimitId;
+                groupPill.Margin = new Thickness(0, 0, 4, 4);
+                pills.Children.Add(groupPill);
+            }
+            panel.Children.Add(pills);
+        }
+        else if (groups.Count == 1 && latest.LimitName is { Length: > 0 } singleGroup)
+        {
+            panel.Children.Add(Spaced(Theme.Label(singleGroup, 10.5, Theme.Secondary), 2, 0));
+        }
 
         // The Mac's headline (v1.0.135): when the limit arrives first, the run-out time; otherwise what is left at reset.
         var runOutAt = Forecast.RunOutAt(window);

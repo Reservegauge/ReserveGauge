@@ -10,15 +10,18 @@ internal static class HistoryTools
 {
     internal const string IssuesPage = "https://github.com/Reservegauge/ReserveGauge/issues/new";
 
-    /// <summary>The Mac's export columns that Windows readings carry, oldest first. False when the file could not be written.</summary>
+    /// <summary>Every reading as CSV, oldest first, ending with its model group's id and name (blank for a provider
+    /// with one quota). Modelled on the Mac's export, but these are this app's own columns. False when the file could not be written.</summary>
     internal static bool ExportCsv(IEnumerable<Snapshot> readings, string destination)
     {
         static string Time(DateTimeOffset at) => at.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
         static string Number(double value) => value.ToString(CultureInfo.InvariantCulture);
-        var rows = new List<string> { "timestamp,provider,window,usedPercent,remainingPercent,resetAt,windowStart,confidence" };
+        // RFC 4180: a cell holding a comma, quote or line break is quoted, with its quotes doubled.
+        static string Cell(string? value) => value is null ? "" : value.IndexOfAny([',', '"', '\r', '\n']) < 0 ? value : $"\"{value.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
+        var rows = new List<string> { "timestamp,provider,window,usedPercent,remainingPercent,resetAt,windowStart,confidence,limitId,limitName" };
         rows.AddRange(readings.OrderBy(r => r.Timestamp).Select(r => string.Join(',',
             Time(r.Timestamp), r.Provider, r.WindowLabel, Number(r.UsedPercent), Number(r.RemainingPercent),
-            Time(r.ResetAt), Time(r.ResetAt.AddMinutes(-r.WindowDurationMins)), r.LowConfidence ? "low" : "high")));
+            Time(r.ResetAt), Time(r.ResetAt.AddMinutes(-r.WindowDurationMins)), r.LowConfidence ? "low" : "high", Cell(r.LimitId), Cell(r.LimitName))));
         try
         {
             File.WriteAllText(destination + ".tmp", string.Join("\n", rows) + "\n");
@@ -52,18 +55,23 @@ internal static class HistoryTools
             $"mode: {(settings.DemoMode ? "demo" : "live")}",
             $"alerts: {(settings.AlertsEnabled ? settings.AlertsSnoozed(now) ? "snoozed" : "on" : "off")}",
             $"claude hooks: {(ClaudeHooks.IsInstalled() ? "on" : "off")}",
+            $"antigravity partner models: {(settings.ShowAntigravityPartnerModels ? "on" : "off")}",
         };
         foreach (var provider in ProviderInfo.All)
         {
             if (!settings.For(provider.Key).Enabled) { lines.Add($"{provider.Name}: off"); continue; }
-            var windows = QuotaWindow.For(provider.Key, snapshots, now);
+            var windows = QuotaWindow.For(provider.Key, snapshots, now, includePartnerGroups: true);
             var newest = snapshots.Where(s => s.Provider == provider.Key).Select(s => (DateTimeOffset?)s.Timestamp).Max();
             var state = newest is { } at ? $"last reading {Forecast.Span(now - at)} ago" : "no readings";
-            var quota = string.Join(", ", windows.Select(w => $"{w.Latest.WindowLabel} used {w.Latest.UsedPercent:0}%, {w.Forecast.Status}"));
+            var quota = string.Join(", ", windows.Select(w => $"{Group(w.Latest)}{w.Latest.WindowLabel} used {w.Latest.UsedPercent:0}%, {w.Forecast.Status}"));
             lines.Add($"{provider.Name}: {state}{(quota.Length > 0 ? "; " + quota : "")}");
             if (notes.TryGetValue(provider.Key, out var note) && note.Length > 0) { lines.Add($"  note: {note}"); }
         }
         return Redact(string.Join(Environment.NewLine, lines), Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Environment.UserName);
+
+        // Antigravity's model group, marked when the dashboard hides it.
+        string Group(Snapshot latest) => latest.LimitId is null ? ""
+            : $"{latest.LimitName ?? latest.LimitId}{(latest.IsPartnerGroup && !settings.ShowAntigravityPartnerModels ? " (hidden)" : "")} ";
     }
 
     /// <summary>The Mac's AppLogger.redact patterns, plus account ids and anything naming this PC's user.</summary>

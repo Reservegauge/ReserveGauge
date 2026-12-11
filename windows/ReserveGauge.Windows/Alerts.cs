@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO;
 using System.Text.Json;
 
@@ -24,6 +25,8 @@ internal sealed class Alerts(string path)
         public Dictionary<string, DateTimeOffset> Sent { get; set; } = [];
         /// <summary>Reset reminders waiting for their window's reset: provider and window to the expected reset.</summary>
         public Dictionary<string, DateTimeOffset> Reminders { get; set; } = [];
+        /// <summary>A reminder's short Antigravity model group name ("Gemini"), kept only where the title needs it.</summary>
+        public Dictionary<string, string> Labels { get; set; } = [];
     }
 
     internal static Alerts Default() => new(AppData.File("alerts.json"));
@@ -40,39 +43,78 @@ internal sealed class Alerts(string path)
         var alerts = new List<Alert>();
         var muted = !settings.AlertsEnabled || settings.DemoMode || settings.AlertsSnoozed(now);
         var enabled = ProviderInfo.All.Where(p => settings.For(p.Key).Enabled).ToList();
-        var windows = enabled.SelectMany(p => QuotaWindow.For(p.Key, snapshots, now).Select(w => (Provider: p, Window: w))).ToList();
+        var windows = enabled.SelectMany(p => QuotaWindow.For(p.Key, snapshots, now, settings.ShowAntigravityPartnerModels).Select(w => (Provider: p, Window: w))).ToList();
+        // Antigravity's model groups each alert on their own; the group is named when more than one is shown, or for partner models.
+        var visibleGroups = enabled.ToDictionary(p => p.Key, p => windows.Where(w => w.Provider.Key == p.Key && w.Window.Latest.LimitId is not null)
+            .Select(w => w.Window.Latest.LimitId).Distinct().Count());
+        bool NamesGroup(ProviderInfo provider, Snapshot latest) => latest.LimitName is { Length: > 0 } && (visibleGroups[provider.Key] > 1 || latest.IsPartnerGroup);
 
-        if (muted || !settings.AlertOnReset) { state.Reminders.Clear(); }
+        if (muted || !settings.AlertOnReset) { state.Reminders.Clear(); state.Labels.Clear(); }
         else
         {
-            var planned = windows.ToDictionary(w => $"{w.Provider.Key}-{w.Window.Latest.WindowDurationMins:0}-reset", w => (w.Provider, w.Window.Latest));
+            var planned = new Dictionary<string, (ProviderInfo Provider, Snapshot Latest)>();
+            foreach (var (provider, window) in windows) { planned.TryAdd(ReminderId(provider.Key, window.Latest), (provider, window.Latest)); }
+            // Whether each provider's newest report has model groups; null before its first reading.
+            var latestGrouped = enabled.ToDictionary(p => p.Key, p =>
+            {
+                var latestTime = snapshots.Where(s => s.Provider == p.Key).Select(s => (DateTimeOffset?)s.Timestamp).Max();
+                return latestTime is { } t ? snapshots.Any(s => s.Provider == p.Key && s.Timestamp == t && s.LimitId is { Length: > 0 }) : (bool?)null;
+            });
             foreach (var (id, due) in state.Reminders.ToList())
             {
-                var provider = enabled.FirstOrDefault(p => id.StartsWith(p.Key + "-", StringComparison.Ordinal));
+                var parsed = ParseReminder(id);
+                var provider = parsed is { } p ? enabled.FirstOrDefault(e => e.Key == p.Provider) : null;
+                state.Labels.TryGetValue(id, out var label);
                 // A reading taken before the reset was due that shows a different reset means the window reset early or
                 // moved: withdraw the stale reminder. One taken after it is just the next window, and the reminder stands.
-                if (provider is null || planned.TryGetValue(id, out var current) && current.Latest.ResetAt != due && current.Latest.Timestamp < due)
+                // A hidden partner model group's reminder goes too. Once the newest report has model groups, one saved by a
+                // version without them goes even inside the grace after it was due: it may belong to the partner group, now
+                // hidden by default, and each shown group keeps its own. After a rollback to a version without groups, the
+                // newest report has none, so leftover group reminders go and only the ungrouped one can fire.
+                if (provider is null || parsed is not { } reminder
+                    || !planned.ContainsKey(id) && latestGrouped[provider.Key] is { } grouped && grouped == (reminder.LimitId is null)
+                    || reminder.LimitId is { } hiddenId && !settings.ShowAntigravityPartnerModels
+                        && (AntigravityGroup.IsPartner(hiddenId, label) || label == AntigravityGroup.PartnerShortName)
+                    || planned.TryGetValue(id, out var current) && current.Latest.ResetAt != due && current.Latest.Timestamp < due)
                 {
                     state.Reminders.Remove(id);
+                    state.Labels.Remove(id);
                     continue;
                 }
                 if (due > now) { continue; }
                 state.Reminders.Remove(id);
+                state.Labels.Remove(id);
                 var key = $"{id}-{due.ToUnixTimeSeconds()}";
                 if (now - due > ReminderGrace || !state.Sent.TryAdd(key, due)) { continue; }
-                var minutes = double.Parse(id.Split('-')[1], System.Globalization.CultureInfo.InvariantCulture);
-                alerts.Add(new($"{provider.DashboardName} expected reset is due", $"Open ReserveGauge to refresh your {ResetName(minutes)} usage."));
+                if (label is null && reminder.LimitId is { } limitId && (visibleGroups[provider.Key] > 1 || AntigravityGroup.IsPartner(limitId, null)))
+                {
+                    label = snapshots.Where(s => s.Provider == provider.Key && s.LimitId == limitId).MaxBy(s => s.Timestamp) is { LimitName: { Length: > 0 } } named
+                        ? AntigravityGroup.ShortName(named.LimitName, limitId) : null;
+                }
+                var name = label is { Length: > 0 } ? $"{provider.DashboardName} ({label})" : provider.DashboardName;
+                alerts.Add(new($"{name} expected reset is due", $"Open ReserveGauge to refresh your {ResetName(reminder.Minutes)} usage."));
             }
-            foreach (var (id, (_, latest)) in planned) { state.Reminders[id] = latest.ResetAt; }
+            foreach (var (id, (provider, latest)) in planned)
+            {
+                state.Reminders[id] = latest.ResetAt;
+                if (NamesGroup(provider, latest)) { state.Labels[id] = AntigravityGroup.ShortName(latest.LimitName, latest.LimitId); } else { state.Labels.Remove(id); }
+            }
         }
 
         if (!muted && settings.AlertUsageWarnings)
         {
             foreach (var (provider, window) in windows)
             {
-                foreach (var (kind, alert) in Warnings(provider, window, now))
+                var latest = window.Latest;
+                var reset = latest.ResetAt.ToUnixTimeSeconds();
+                var legacySeries = $"{provider.Key}-{latest.WindowDurationMins:0}";
+                var series = latest.LimitId is { Length: > 0 } limitId ? $"{provider.Key}|{limitId}|{latest.WindowDurationMins:0}" : legacySeries;
+                foreach (var (kind, alert) in Warnings(provider, window, now, NamesGroup(provider, latest)))
                 {
-                    if (state.Sent.TryAdd($"{provider.Key}-{window.Latest.WindowDurationMins:0}-{window.Latest.ResetAt.ToUnixTimeSeconds()}-{kind}", window.Latest.ResetAt)) { alerts.Add(alert); }
+                    // A warning a version without model groups already sent for this window and reset is not sent again.
+                    // Only the group's own key is recorded, so groups sharing a reset never hold back each other's warnings.
+                    if (series != legacySeries && state.Sent.ContainsKey($"{legacySeries}-{reset}-{kind}")) { continue; }
+                    if (state.Sent.TryAdd($"{series}-{reset}-{kind}", latest.ResetAt)) { alerts.Add(alert); }
                 }
             }
         }
@@ -83,13 +125,36 @@ internal sealed class Alerts(string path)
         return alerts;
     }
 
+    /// <summary>A one-quota provider keeps the key earlier versions saved; a model group adds its id.</summary>
+    private static string ReminderId(string provider, Snapshot latest) => latest.LimitId is { Length: > 0 } limitId
+        ? $"{provider}|{limitId}|{latest.WindowDurationMins:0}-reset"
+        : $"{provider}-{latest.WindowDurationMins:0}-reset";
+
+    /// <summary>"codex-300-reset" or "gemini|antigravity:gemini-models|300-reset"; null for anything else.</summary>
+    private static (string Provider, string? LimitId, double Minutes)? ParseReminder(string id)
+    {
+        if (!id.EndsWith("-reset", StringComparison.Ordinal)) { return null; }
+        var body = id[..^"-reset".Length];
+        var first = body.IndexOf('|');
+        var (provider, limitId, minutes) = first switch
+        {
+            > 0 when body.LastIndexOf('|') is var last && last > first => (body[..first], (string?)body[(first + 1)..last], body[(last + 1)..]),
+            < 0 when body.LastIndexOf('-') is > 0 and var dash => (body[..dash], (string?)null, body[(dash + 1)..]),
+            _ => ("", (string?)null, ""),
+        };
+        return provider.Length > 0 && limitId is not "" && double.TryParse(minutes, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
+            ? (provider, limitId, value) : null;
+    }
+
     /// <summary>The Mac's evaluate(warnings:): only for a fresh, confident reading of a window that has not reset.</summary>
-    internal static IEnumerable<(string Kind, Alert Alert)> Warnings(ProviderInfo provider, QuotaWindow window, DateTimeOffset now)
+    /// <param name="includeGroupName">Names the Antigravity model group, when several are shown or it is the partner models.</param>
+    internal static IEnumerable<(string Kind, Alert Alert)> Warnings(ProviderInfo provider, QuotaWindow window, DateTimeOffset now, bool includeGroupName = false)
     {
         var (latest, forecast) = window;
         var age = now - latest.Timestamp;
         if (latest.LowConfidence || age < TimeSpan.Zero || age > TimeSpan.FromHours(1) || forecast.Status == PaceStatus.NoData || latest.ResetAt <= now) { yield break; }
-        var name = provider.DashboardName;
+        var name = includeGroupName && latest.LimitName is { Length: > 0 }
+            ? $"{provider.DashboardName} ({AntigravityGroup.ShortName(latest.LimitName, latest.LimitId)})" : provider.DashboardName;
         var label = latest.WindowLabel;
         var isLong = latest.WindowDurationMins >= 1_440;
         if (!isLong && latest.UsedPercent >= SessionUsageAbove)
@@ -136,7 +201,14 @@ internal sealed class Alerts(string path)
 
     private State Load()
     {
-        try { if (File.Exists(path) && JsonSerializer.Deserialize<State>(File.ReadAllText(path)) is { Sent: not null, Reminders: not null } saved) { return saved; } }
+        try
+        {
+            if (File.Exists(path) && JsonSerializer.Deserialize<State>(File.ReadAllText(path)) is { Sent: not null, Reminders: not null } saved)
+            {
+                saved.Labels ??= [];
+                return saved;
+            }
+        }
         catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException) { }
         return new State();
     }

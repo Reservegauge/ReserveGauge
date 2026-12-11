@@ -73,6 +73,9 @@ internal sealed class AppSettings
     public bool ShowSpendTracking { get; set; } = true;
     /// <summary>The Mac's currencyGBP: spend in pounds; off shows US dollars.</summary>
     public bool SpendInGbp { get; set; } = true;
+    /// <summary>The Mac's showAntigravityPartnerModels: Antigravity's Claude and GPT quota on the dashboard card, forecasts
+    /// and alerts. Off by default, as on the Mac. The taskbar always counts it.</summary>
+    public bool ShowAntigravityPartnerModels { get; set; }
 
     /// <summary>Keys this version does not know, such as ones a newer version wrote, kept so a save never drops them.</summary>
     [JsonExtensionData]

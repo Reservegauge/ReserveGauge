@@ -540,7 +540,7 @@ var oldSettings = Path.Combine(appData, "old-settings.json");
 File.WriteAllText(oldSettings, """{"ShowRemaining":false,"Providers":{"grok":{"Enabled":false,"OnDashboard":true,"OnStrip":true}},"FutureChoice":{"kept":1}}""");
 var upgraded = AppSettings.Load(oldSettings);
 Check("an older settings file loads with the Mac's defaults for the new choices and keeps its own",
-    upgraded is { ShowRemaining: false, DemoMode: false, AlertsEnabled: false, AlertUsageWarnings: true, AlertOnReset: true, AlertsSnoozedUntil: null, TaskbarActivity: true, ShowSpendTracking: true, SpendInGbp: true }
+    upgraded is { ShowRemaining: false, DemoMode: false, AlertsEnabled: false, AlertUsageWarnings: true, AlertOnReset: true, AlertsSnoozedUntil: null, TaskbarActivity: true, ShowSpendTracking: true, SpendInGbp: true, ShowAntigravityPartnerModels: false }
     && !upgraded.For("grok").Enabled);
 Check("a save keeps settings keys this version does not know", upgraded.Save(oldSettings) && File.ReadAllText(oldSettings).Contains("\"FutureChoice\"", StringComparison.Ordinal));
 
@@ -593,9 +593,9 @@ System.Globalization.CultureInfo.CurrentCulture = culture;
 var csv = File.ReadAllLines(exportPath);
 Check("the CSV export has the header and one row per reading, oldest first, with dots for decimals",
     exported && csv.Length == 3
-    && csv[0] == "timestamp,provider,window,usedPercent,remainingPercent,resetAt,windowStart,confidence"
-    && csv[1] == "2026-12-02T11:00:00Z,codex,5h,30,70,2026-12-02T14:00:00Z,2026-12-02T09:00:00Z,low"
-    && csv[2] == "2026-12-02T12:00:00Z,codex,5h,40.5,59.5,2026-12-02T14:00:00Z,2026-12-02T09:00:00Z,high");
+    && csv[0] == "timestamp,provider,window,usedPercent,remainingPercent,resetAt,windowStart,confidence,limitId,limitName"
+    && csv[1] == "2026-12-02T11:00:00Z,codex,5h,30,70,2026-12-02T14:00:00Z,2026-12-02T09:00:00Z,low,,"
+    && csv[2] == "2026-12-02T12:00:00Z,codex,5h,40.5,59.5,2026-12-02T14:00:00Z,2026-12-02T09:00:00Z,high,,");
 Check("an export to a folder that cannot be written reports failure", !HistoryTools.ExportCsv([], Path.Combine(appData, "missing", "export.csv")));
 
 // Diagnostics leave out secrets and anything naming the person.
@@ -608,6 +608,345 @@ Check("diagnostics remove tokens, emails, account ids and the user's name",
     && !redacted.Contains("123e4567", StringComparison.Ordinal) && !redacted.Contains("Sam.Smith", StringComparison.OrdinalIgnoreCase)
     && redacted.Contains(@"%USERPROFILE%\.claude\projects", StringComparison.Ordinal));
 
+// Antigravity model groups: each group is its own quota, as the Mac's AntigravityUsage reports them.
+const string GeminiGroup = "antigravity:gemini-models";
+const string PartnerGroup = "antigravity:claude-and-gpt-models";
+string Iso(DateTimeOffset at) => at.ToString("O", System.Globalization.CultureInfo.InvariantCulture);
+string AgyBucket(string window, string remaining, DateTimeOffset resets) => $$"""{"window":"{{window}}","remaining_fraction":{{remaining}},"reset_time":"{{Iso(resets)}}"}""";
+string AgyGroup(string name, params string[] buckets) => $$"""{"name":"{{name}}","buckets":[{{string.Join(",", buckets)}}]}""";
+string AgyReply(params string[] groups) => """{"status":"SUCCESS","num_turns":0,"command":{"data":{"groups":[""" + string.Join(",", groups) + "]}}}";
+(List<Snapshot> Snapshots, string Status) ParseAgy(string json) { using var d = JsonDocument.Parse(json); return ProviderFetcher.ParseGeminiUsage(d.RootElement, now); }
+bool Close(double actual, double expected) => Math.Abs(actual - expected) < 1e-9;
+var agySoon = now.AddHours(3);
+var agyWeek = now.AddDays(4);
+
+var parsedAgy = ParseAgy(AgyReply(
+    AgyGroup("Gemini Models", AgyBucket("5h", "0.85", agySoon), AgyBucket("weekly", "0.74", agyWeek)),
+    AgyGroup("Claude and GPT models", AgyBucket("5h", "0.4", agySoon.AddMinutes(-45)), AgyBucket("weekly", "0.6", agyWeek)),
+    AgyGroup(" gemini   models ", AgyBucket("5h", "0.01", agySoon)),
+    AgyGroup("   ", AgyBucket("5h", "0.5", agySoon)),
+    AgyGroup("Doubled", AgyBucket("5h", "0.5", agySoon), AgyBucket("5h", "0.6", agySoon), AgyBucket("weekly", "0.5", agyWeek)),
+    AgyGroup("Bad Values", AgyBucket("5h", "1.5", agySoon), AgyBucket("weekly", "\"NaN\"", agyWeek)),
+    AgyGroup("Negative", AgyBucket("5h", "-0.1", agySoon))));
+Check("each Antigravity model group and window is its own reading, in payload order",
+    parsedAgy.Status == "ok" && parsedAgy.Snapshots.Select(s => s.SeriesKey).SequenceEqual([$"{GeminiGroup}@300", $"{GeminiGroup}@10080", $"{PartnerGroup}@300", $"{PartnerGroup}@10080", "antigravity:doubled@10080"])
+    && parsedAgy.Snapshots[0] is { Provider: "gemini", LimitName: "Gemini Models" } gem && Close(gem.UsedPercent, 15) && Close(gem.RemainingPercent, 85) && gem.ResetAt == agySoon
+    && parsedAgy.Snapshots[2] is { LimitName: "Claude and GPT in Antigravity", IsPartnerGroup: true } partnerReading && Close(partnerReading.UsedPercent, 60));
+Check("a repeated group name keeps the first, and a window reported twice in a group is left out",
+    parsedAgy.Snapshots.Count(s => s.LimitId == GeminiGroup) == 2 && parsedAgy.Snapshots.Single(s => s.LimitId == "antigravity:doubled").WindowDurationMins == 10_080);
+var emptyFirstCopy = ParseAgy(AgyReply(
+    AgyGroup("Gemini Models"), AgyGroup("Gemini Models", AgyBucket("5h", "2", agySoon)),
+    AgyGroup("Gemini Models", AgyBucket("5h", "0.7", agySoon)), AgyGroup("Gemini Models", AgyBucket("5h", "0.1", agySoon))));
+Check("a repeated group name with no usable window does not block a later valid copy",
+    emptyFirstCopy is { Status: "ok", Snapshots: [{ LimitId: GeminiGroup, WindowDurationMins: 300 } secondCopy] } && Close(secondCopy.UsedPercent, 30));
+Check("out-of-range and non-numeric remaining fractions are rejected",
+    !parsedAgy.Snapshots.Any(s => s.LimitId is "antigravity:bad-values" or "antigravity:negative"));
+Check("Antigravity group ids and names follow the Mac, with separator-safe fallback ids",
+    AntigravityGroup.LimitId("Gemini Models") == GeminiGroup && AntigravityGroup.LimitId("Claude and GPT models") == PartnerGroup
+    && AntigravityGroup.LimitId("  ***  ") == "antigravity:group-2a2a2a" && AntigravityGroup.DisplayName(" Claude and GPT models ") == "Claude and GPT in Antigravity"
+    && AntigravityGroup.ShortName("Claude and GPT in Antigravity", PartnerGroup) == "Claude & GPT" && AntigravityGroup.ShortName("Gemini Models", GeminiGroup) == "Gemini"
+    && AntigravityGroup.ShortName("Experimental Models", "antigravity:experimental-models") == "Experimental Models");
+var mixedExpiry = ParseAgy(AgyReply(AgyGroup("Gemini Models", AgyBucket("5h", "0", now.AddMinutes(-1)), AgyBucket("weekly", "0.5", agyWeek))));
+Check("an expired bucket is never kept beside a current one", mixedExpiry is { Status: "ok", Snapshots: [{ WindowDurationMins: 10_080 }] });
+Check("a reply with only expired buckets waits for the quota to refresh",
+    ParseAgy(AgyReply(AgyGroup("Gemini Models", AgyBucket("5h", "0", now), AgyBucket("weekly", "0.2", now.AddDays(-1))))) is { Snapshots: [], Status: "Awaiting quota refresh." });
+Check("a reply that is not a quota report is refused",
+    ParseAgy("""{"status":"SUCCESS","num_turns":1,"command":{"data":{"groups":[]}}}""").Status == "Gemini quota reply was not a quota report."
+    && ParseAgy("""{"status":"ERROR","num_turns":0}""").Status == "Gemini quota reply was not a quota report."
+    && ParseAgy("""{"status":"SUCCESS","num_turns":"0"}""").Status == "Gemini quota reply was not a quota report."
+    && ParseAgy("[]").Status == "Gemini quota reply was not a quota report.");
+Check("an empty or malformed Antigravity report reads as no quota, without throwing",
+    ParseAgy(AgyReply()).Status == "Antigravity reported no quota for this account."
+    && ParseAgy("""{"status":"SUCCESS","num_turns":0,"command":{"data":{"groups":{}}}}""").Status == "Antigravity reported no quota for this account."
+    && ParseAgy("""{"status":"SUCCESS","num_turns":0,"command":"none"}""").Status == "Antigravity reported no quota for this account."
+    && ParseAgy("""{"status":"SUCCESS","num_turns":0,"command":{"data":{"groups":[1,{"name":5},{"name":"G","buckets":{}},{"name":"H","buckets":[1,{"window":5}]}]}}}""").Status == "Antigravity reported no quota for this account.");
+
+var agyFolder = Directory.CreateTempSubdirectory("reservegauge-agy-").FullName;
+try
+{
+    var agyHistory = Path.Combine(agyFolder, "snapshots.ndjson");
+    ProviderFetcher.AppendReport(agyHistory, parsedAgy.Snapshots);
+    ProviderFetcher.AppendReport(agyHistory, [At(0, 20)]);
+    var written = File.ReadAllLines(agyHistory);
+    var reread = SnapshotReader.Read(agyHistory);
+    Check("a grouped report names its groups and windows in payload order and survives the history format",
+        reread.Where(s => s.Provider == "gemini").All(s => s.ReportedSeries!.SequenceEqual(parsedAgy.Snapshots.Select(p => p.SeriesKey)))
+        && reread.Where(s => s.Provider == "gemini").Select(s => (s.LimitId, s.LimitName)).SequenceEqual(parsedAgy.Snapshots.Select(s => (s.LimitId, s.LimitName))));
+    Check("one-quota reports stay compact: no group fields and no nulls on disk",
+        written[^1].Contains("\"reportedWindows\"", StringComparison.Ordinal) && !written[^1].Contains("limitId", StringComparison.Ordinal)
+        && !written[^1].Contains("reportedSeries", StringComparison.Ordinal) && !written.Any(line => line.Contains("null", StringComparison.Ordinal))
+        && reread[^1] is { Provider: "codex", LimitId: null, ReportedSeries: null });
+
+    // Claude's status-line bridge writes a limit id; its readings must stay one series with the account's.
+    var bridged = Path.Combine(agyFolder, "claude.ndjson");
+    var oldHour = now.AddDays(-3).AddMinutes(-now.AddDays(-3).Minute);
+    string ClaudeBridge(DateTimeOffset at, double used, DateTimeOffset resets) =>
+        $$"""{"provider":"claude","timestamp":"{{Iso(at)}}","resetAt":"{{Iso(resets)}}","usedPercent":{{used}},"remainingPercent":{{100 - used}},"windowDurationMins":300,"limitId":"claude-fiveHour","limitName":"fiveHour","source":"claude.statusline","historyLock":1}""";
+    File.WriteAllLines(bridged, [ClaudeBridge(now.AddMinutes(-30), 30, now.AddHours(2))]);
+    ProviderFetcher.AppendReport(bridged, [new Snapshot("claude", now, now.AddHours(2), 34, 66, 300)]);
+    var claudeReadings = SnapshotReader.Read(bridged);
+    Check("a Claude status-line reading and an account reading are one five-hour window",
+        claudeReadings.All(s => s.LimitId is null && s.LimitName is null && s.ReportedSeries is null)
+        && QuotaWindow.For("claude", claudeReadings, now) is [{ Latest.UsedPercent: 34 }]);
+    File.WriteAllLines(bridged, [ClaudeBridge(oldHour.AddMinutes(10), 10, oldHour.AddHours(4)), ClaudeBridge(oldHour.AddMinutes(1), 9, oldHour.AddHours(4))]);
+    ProviderFetcher.AppendReport(bridged, [new Snapshot("claude", oldHour.AddMinutes(20), oldHour.AddHours(4), 12, 88, 300)]);
+    History.Compact(bridged, now, whenLargerThan: 0);
+    Check("Claude's bridge and account readings share one hourly slot in compaction", SnapshotReader.Read(bridged) is [{ UsedPercent: 12 }]);
+
+    // Compaction keeps one reading an hour for each model group, and leaves the other providers as they were.
+    var compacting = Path.Combine(agyFolder, "compact.ndjson");
+    Snapshot Old(string provider, string? limitId, double minute, double used) =>
+        new(provider, oldHour.AddMinutes(minute), oldHour.AddHours(4), used, 100 - used, 300, LimitId: limitId, LimitName: limitId is null ? null : limitId == PartnerGroup ? "Claude and GPT in Antigravity" : "Gemini Models");
+    foreach (var reading in new[] { Old("gemini", GeminiGroup, 10, 11), Old("gemini", PartnerGroup, 12, 50), Old("codex", null, 13, 5), Old("gemini", GeminiGroup, 20, 12), Old("gemini", PartnerGroup, 22, 55), Old("codex", null, 23, 6) })
+    {
+        ProviderFetcher.AppendReport(compacting, [reading]);
+    }
+    History.Compact(compacting, now, whenLargerThan: 0);
+    var compacted = SnapshotReader.Read(compacting);
+    Check("interleaved Antigravity groups compact independently, and Codex as before",
+        compacted.Count == 3 && compacted.Single(s => s.LimitId == GeminiGroup).UsedPercent == 12
+        && compacted.Single(s => s.LimitId == PartnerGroup).UsedPercent == 55 && compacted.Single(s => s.Provider == "codex").UsedPercent == 6);
+}
+finally { Directory.Delete(agyFolder, recursive: true); }
+
+Snapshot Agy(string limitId, double minutesAgo, double used, DateTimeOffset resets, double window = 300, string[]? series = null) =>
+    new("gemini", now.AddMinutes(-minutesAgo), resets, used, 100 - used, window, ReportedWindows: [300, 10_080],
+        LimitId: limitId, LimitName: limitId == PartnerGroup ? "Claude and GPT in Antigravity" : "Gemini Models", ReportedSeries: series);
+string[] bothGroups = [$"{GeminiGroup}@300", $"{GeminiGroup}@10080", $"{PartnerGroup}@300", $"{PartnerGroup}@10080"];
+// Group A climbs steadily; group B resets and jumps about between the same refreshes.
+var groupA = new[] { Agy(GeminiGroup, 120, 10, agySoon, series: bothGroups), Agy(GeminiGroup, 60, 20, agySoon, series: bothGroups), Agy(GeminiGroup, 0, 30, agySoon, series: bothGroups) };
+var groupB = new[] { Agy(PartnerGroup, 120, 90, now.AddMinutes(30), series: bothGroups), Agy(PartnerGroup, 60, 2, now.AddHours(4), series: bothGroups), Agy(PartnerGroup, 0, 70, now.AddHours(4.5), series: bothGroups) };
+var groupsOnly = QuotaWindow.For("gemini", [.. groupA], now);
+var together = QuotaWindow.For("gemini", [.. groupA, .. groupB], now);
+Check("one model group's resets and jumps never move another group's forecast",
+    together.Count == 2 && together.Single(w => w.Latest.LimitId == GeminiGroup) is { } aWindow
+    && aWindow.Forecast == groupsOnly.Single().Forecast && aWindow.Latest.UsedPercent == 30 && aWindow.Forecast.ProjectedUsed is > 30);
+Check("model groups list in report order, partner models included by default",
+    together.Select(w => w.Latest.LimitId).SequenceEqual([GeminiGroup, PartnerGroup]));
+Check("partner models can be left out", QuotaWindow.For("gemini", [.. groupA, .. groupB], now, includePartnerGroups: false) is [{ Latest.LimitId: GeminiGroup }]);
+var legacyGemini = new Snapshot("gemini", now.AddMinutes(-5), agySoon, 40, 60, 300, ReportedWindows: [300, 10_080]);
+var legacyWeek = new Snapshot("gemini", now.AddMinutes(-5), agyWeek, 45, 55, 10_080, ReportedWindows: [300, 10_080]);
+Check("readings from before model groups still show until a grouped report arrives",
+    QuotaWindow.For("gemini", [legacyGemini, legacyWeek], now).Count == 2);
+var retiring = new[] { Agy(GeminiGroup, 10, 25, agySoon, series: bothGroups), Agy(GeminiGroup, 10, 30, agyWeek, 10_080, bothGroups), Agy(PartnerGroup, 10, 50, agySoon, series: bothGroups) };
+var latestReport = Agy(GeminiGroup, 0, 26, agySoon, series: [$"{GeminiGroup}@300"]);
+Check("the latest grouped report drops retired groups, dropped windows and ungrouped readings at once",
+    QuotaWindow.For("gemini", [legacyGemini, legacyWeek, .. retiring, latestReport], now) is [{ Latest.UsedPercent: 26, Latest.LimitId: GeminiGroup }]);
+Check("an ungrouped reading gives way to a grouped one as new, even without a report",
+    QuotaWindow.For("gemini", [legacyGemini with { ReportedWindows = null }, Agy(GeminiGroup, 0, 26, agySoon) with { ReportedWindows = null }], now) is [{ Latest.LimitId: GeminiGroup }]);
+var preRollback = new[] { Agy(GeminiGroup, 30, 20, agySoon, series: bothGroups), Agy(PartnerGroup, 30, 40, agySoon, series: bothGroups) };
+var duringRollback = new Snapshot("gemini", now.AddMinutes(-5), agySoon, 33, 67, 300, ReportedWindows: [300]);
+Check("a newer report without model groups (after a rollback) hides the grouped readings taken before it",
+    QuotaWindow.For("gemini", [.. preRollback, duringRollback], now) is [{ Latest.LimitId: null, Latest.UsedPercent: 33 }]);
+Check("the next grouped report takes over again after a rollback",
+    QuotaWindow.For("gemini", [.. preRollback, duringRollback, Agy(GeminiGroup, 0, 35, agySoon, series: [$"{GeminiGroup}@300"])], now) is [{ Latest.LimitId: GeminiGroup, Latest.UsedPercent: 35 }]);
+var tiedWindows = QuotaWindow.For("gemini", [Agy(GeminiGroup, 0, 40, agyWeek, 10_080, bothGroups), Agy(PartnerGroup, 0, 40, agyWeek.AddHours(-6), 10_080, bothGroups)], now);
+Check("the taskbar breaks a tie in remaining on the sooner reset",
+    tiedWindows.Count == 2 && tiedWindows[0].Latest.LimitId == GeminiGroup
+    && QuotaWindow.ForStrip(tiedWindows, preferLongWindow: true)?.Latest.LimitId == PartnerGroup);
+Check("an expired model group bucket is not shown",
+    QuotaWindow.For("gemini", [Agy(GeminiGroup, 0, 100, now, series: bothGroups), Agy(PartnerGroup, 0, 20, agySoon, series: bothGroups)], now) is [{ Latest.LimitId: PartnerGroup }]);
+
+// The taskbar shows the lowest remaining across every group, partner models included.
+var stripWindows = QuotaWindow.For("gemini", [
+    Agy(GeminiGroup, 0, 20, agySoon, series: bothGroups), Agy(GeminiGroup, 0, 30, agyWeek, 10_080, bothGroups),
+    Agy(PartnerGroup, 0, 60, agySoon, series: bothGroups), Agy(PartnerGroup, 0, 10, agyWeek, 10_080, bothGroups)], now);
+Check("the taskbar picks the lowest remaining group for each window",
+    QuotaWindow.ForStrip(stripWindows, preferLongWindow: false)?.Latest is { LimitId: PartnerGroup, UsedPercent: 60 }
+    && QuotaWindow.ForStrip(stripWindows, preferLongWindow: true)?.Latest is { LimitId: GeminiGroup, UsedPercent: 30 });
+Check("one-quota providers keep their taskbar window",
+    QuotaWindow.ForStrip(QuotaWindow.For("codex", [At(0, 20), At(0, 50, now.AddHours(2), 300)], now), true)?.Latest.WindowDurationMins == 10_080
+    && QuotaWindow.ForStrip(QuotaWindow.For("codex", [At(0, 20), At(0, 50, now.AddHours(2), 300)], now), false)?.Latest.WindowDurationMins == 300
+    && QuotaWindow.ForStrip(QuotaWindow.For("grok", [At(0, 11, now.AddDays(20), 43_200) with { Provider = "grok" }], now), false)?.Latest.WindowDurationMins == 43_200
+    && QuotaWindow.ForStrip([], true) is null);
+var live = DateTimeOffset.UtcNow;
+Snapshot LiveAgy(string limitId, double used, double window, DateTimeOffset resets) =>
+    new("gemini", live, resets, used, 100 - used, window, LimitId: limitId, LimitName: limitId == PartnerGroup ? "Claude and GPT in Antigravity" : "Gemini Models");
+IReadOnlyList<Snapshot> trayReadings = [
+    new("codex", live, live.AddHours(2), 15, 85, 300), new("codex", live, live.AddDays(3), 25, 75, 10_080),
+    LiveAgy(GeminiGroup, 20, 300, live.AddHours(2)), LiveAgy(GeminiGroup, 30, 10_080, live.AddDays(3)),
+    LiveAgy(PartnerGroup, 60, 300, live.AddHours(3)), LiveAgy(PartnerGroup, 10, 10_080, live.AddDays(3)),
+    LiveAgy(PartnerGroup, 100, 300, live.AddMinutes(-1)) with { Timestamp = live.AddMinutes(-2), LimitId = "antigravity:spent", LimitName = "Spent" }];
+var savedTrayWindow = AppSettings.Current.StripShowsLongWindow;
+string longStrip, shortStrip;
+try
+{
+    AppSettings.Current.StripShowsLongWindow = true;
+    longStrip = Forecast.TrayText(trayReadings);
+    AppSettings.Current.StripShowsLongWindow = false;
+    shortStrip = Forecast.TrayText(trayReadings);
+}
+finally { AppSettings.Current.StripShowsLongWindow = savedTrayWindow; }
+Check("the tray shows Antigravity's lowest active group and Codex as before",
+    longStrip == "Left: Codex 75% · Gemini 70%" && shortStrip == "Left: Codex 85% · Gemini 40%");
+
+// The forecast card follows the group most at risk, and a pin holds one group.
+var antigravityInfo = ProviderInfo.All.Single(p => p.Key == "gemini");
+var calmGemini = new QuotaWindow(Agy(GeminiGroup, 0, 20, agySoon), new ForecastAssessment(PaceStatus.Safe, 30, null));
+var riskyPartner = new QuotaWindow(Agy(PartnerGroup, 0, 70, agySoon), new ForecastAssessment(PaceStatus.Risky, 140, 1.5));
+IReadOnlyList<(ProviderInfo, IReadOnlyList<QuotaWindow>)> grouped = [(codexInfo, [calmWeek]), (antigravityInfo, [calmGemini, riskyPartner])];
+Check("auto focus picks the most urgent group across providers and groups", ForecastCard.Pick(grouped, null)?.Item2.Latest.LimitId == PartnerGroup);
+Check("a pinned group is kept", ForecastCard.Pick(grouped, new ForecastFocus("gemini", 300, GeminiGroup))?.Item2.Latest.LimitId == GeminiGroup);
+IReadOnlyList<(ProviderInfo, IReadOnlyList<QuotaWindow>)> partnersHidden = [(codexInfo, [calmWeek]), (antigravityInfo, [calmGemini])];
+Check("a pinned group that is hidden falls back to auto",
+    ForecastCard.Pick(partnersHidden, new ForecastFocus("gemini", 300, PartnerGroup)) is { } fallback && fallback == ForecastCard.Pick(partnersHidden, null));
+Check("the chart draws only the pinned group's readings",
+    ForecastCard.Series(calmGemini, [.. groupA, Agy(PartnerGroup, 30, 50, agySoon), Agy(PartnerGroup, 0, 70, agySoon)]) is { Count: 3 } chart && chart.All(s => s.LimitId == GeminiGroup));
+// A provider tab opens on its longest window unless several model groups are shown.
+var riskyGeminiSession = new QuotaWindow(Agy(GeminiGroup, 0, 70, agySoon), new ForecastAssessment(PaceStatus.Risky, 140, 1.5));
+var calmGeminiWeek = new QuotaWindow(Agy(GeminiGroup, 0, 30, agyWeek, 10_080), new ForecastAssessment(PaceStatus.Safe, 50, null));
+IReadOnlyList<QuotaWindow> oneGroup = [riskyGeminiSession, calmGeminiWeek];
+Check("with one model group shown, the Antigravity tab opens on its weekly window even when the 5h is more at risk",
+    ForecastCard.Pick([(antigravityInfo, oneGroup)], null)?.Item2.Latest.WindowDurationMins == 300
+    && ForecastCard.TabTarget(antigravityInfo, oneGroup) == new ForecastFocus("gemini", 10_080, GeminiGroup)
+    && ForecastCard.TabTarget(codexInfo, [calmWeek]) == new ForecastFocus("codex", 10_080));
+Check("with two model groups shown, the Antigravity tab opens on the group and window most at risk",
+    ForecastCard.TabTarget(antigravityInfo, [calmGemini, calmGeminiWeek, riskyPartner]) == new ForecastFocus("gemini", 300, PartnerGroup));
+
+// Alerts: each group warns and reminds on its own, named when several are shown, and hidden partner models stay quiet.
+Snapshot AlertAgy(string limitId, double used, DateTimeOffset resets, double window = 300) => Agy(limitId, 0, used, resets, window, bothGroups);
+IReadOnlyList<Snapshot> alertReadings = [AlertAgy(GeminiGroup, 75, now.AddHours(2)), AlertAgy(GeminiGroup, 20, agyWeek, 10_080), AlertAgy(PartnerGroup, 80, now.AddHours(2)), AlertAgy(PartnerGroup, 30, agyWeek, 10_080)];
+var withPartners = new AppSettings { AlertsEnabled = true, AlertOnReset = false, ShowAntigravityPartnerModels = true };
+var groupAlerts = new Alerts(AlertsFile()).Evaluate(withPartners, alertReadings, now);
+Check("two groups with five-hour and weekly windows warn separately, each named",
+    groupAlerts.Any(a => a.Title == "Antigravity (Gemini) 5h usage high" && a.Body == "5h usage is above 70% (now 75%).")
+    && groupAlerts.Any(a => a.Title == "Antigravity (Claude & GPT) 5h usage high"));
+var hiddenAlerts = new Alerts(AlertsFile()).Evaluate(new AppSettings { AlertsEnabled = true, AlertOnReset = false }, alertReadings, now);
+Check("hidden partner models do not warn, and a single group keeps the plain name",
+    hiddenAlerts is [{ Title: "Antigravity 5h usage high" }]);
+var groupResets = new AppSettings { AlertsEnabled = true, AlertUsageWarnings = false, ShowAntigravityPartnerModels = true };
+IReadOnlyList<Snapshot> resetReadings = [AlertAgy(GeminiGroup, 10, now.AddMinutes(30)), AlertAgy(GeminiGroup, 10, agyWeek, 10_080), AlertAgy(PartnerGroup, 10, now.AddMinutes(40)), AlertAgy(PartnerGroup, 10, agyWeek, 10_080)];
+var reminderPath = AlertsFile();
+Check("group reset reminders wait for their resets", new Alerts(reminderPath).Evaluate(groupResets, resetReadings, now).Count == 0);
+var groupDue = new Alerts(reminderPath).Evaluate(groupResets, resetReadings, now.AddMinutes(41));
+Check("each group's reset reminder goes on its own, named",
+    groupDue.Select(a => a.Title).OrderBy(t => t, StringComparer.Ordinal).SequenceEqual(["Antigravity (Claude & GPT) expected reset is due", "Antigravity (Gemini) expected reset is due"])
+    && groupDue.All(a => a.Body == "Open ReserveGauge to refresh your 5-hour usage."));
+var withdrawPath = AlertsFile();
+new Alerts(withdrawPath).Evaluate(groupResets, resetReadings, now);
+var afterHiding = new Alerts(withdrawPath).Evaluate(new AppSettings { AlertsEnabled = true, AlertUsageWarnings = false }, resetReadings, now.AddMinutes(41));
+Check("hiding partner models withdraws their reset reminders", afterHiding is [{ Title: "Antigravity (Gemini) expected reset is due" }]);
+
+// Upgrading from a version without model groups: its alerts.json has no Labels and ungrouped keys.
+string LegacyAlerts(string sent, string reminders)
+{
+    var file = AlertsFile();
+    File.WriteAllText(file, $$"""{"Sent":{{sent}},"Reminders":{{reminders}}}""");
+    return file;
+}
+string When(DateTimeOffset at) => JsonSerializer.Serialize(at);
+var upgradeReminders = LegacyAlerts("{}", $$"""{"gemini-300-reset":{{When(now.AddMinutes(-1))}}}""");
+var upgradeNow = new Alerts(upgradeReminders).Evaluate(new AppSettings { AlertsEnabled = true, AlertUsageWarnings = false }, resetReadings, now);
+var upgradeLater = new Alerts(upgradeReminders).Evaluate(new AppSettings { AlertsEnabled = true, AlertUsageWarnings = false }, resetReadings, now.AddMinutes(41));
+Check("an upgraded ungrouped reset reminder is withdrawn, so no duplicate or hidden-partner reminder goes",
+    upgradeNow.Count == 0 && upgradeLater is [{ Title: "Antigravity expected reset is due" }]
+    && !File.ReadAllText(upgradeReminders).Contains("\"gemini-300-reset\"", StringComparison.Ordinal));
+// After a rollback to a version without model groups, the newest report is ungrouped: its reminder fires once due,
+// even after its window has left the plan, and a leftover group reminder is withdrawn rather than firing beside it.
+var rollbackDue = now.AddMinutes(-1);
+IReadOnlyList<Snapshot> rollbackReadings = [
+    Agy(GeminiGroup, 30, 20, rollbackDue, series: bothGroups), Agy(PartnerGroup, 30, 40, rollbackDue, series: bothGroups),
+    new Snapshot("gemini", now.AddMinutes(-5), rollbackDue, 33, 67, 300, ReportedWindows: [300])];
+var rollbackPath = LegacyAlerts("{}", $$"""{"gemini-300-reset":{{When(rollbackDue)}},"gemini|{{GeminiGroup}}|300-reset":{{When(rollbackDue)}}}""");
+var rollbackAlerts = new Alerts(rollbackPath).Evaluate(new AppSettings { AlertsEnabled = true, AlertUsageWarnings = false }, rollbackReadings, now);
+var rollbackSaved = File.ReadAllText(rollbackPath);
+Check("after a rollback the ungrouped reset reminder still fires once due, and a leftover group reminder is withdrawn",
+    QuotaWindow.For("gemini", rollbackReadings, now).Count == 0
+    && rollbackAlerts is [{ Title: "Antigravity expected reset is due" }]
+    && rollbackSaved.Contains($"\"gemini-300-reset-{rollbackDue.ToUnixTimeSeconds()}\"", StringComparison.Ordinal)
+    && !rollbackSaved.Contains($"{GeminiGroup}|300-reset", StringComparison.Ordinal));
+var sharedReset = now.AddHours(2);
+var upgradeWarnings = LegacyAlerts($$"""{"gemini-300-{{sharedReset.ToUnixTimeSeconds()}}-usage":{{When(sharedReset)}}}""", "{}");
+var afterUpgrade = new Alerts(upgradeWarnings).Evaluate(withPartners, alertReadings, now);
+Check("a warning sent before the upgrade is not sent again for either group",
+    !afterUpgrade.Any(a => a.Title.EndsWith("5h usage high", StringComparison.Ordinal)));
+var sharedPath = AlertsFile();
+var sharedFirst = new Alerts(sharedPath).Evaluate(withPartners, alertReadings, now);
+var sharedAgain = new Alerts(sharedPath).Evaluate(withPartners, alertReadings, now.AddMinutes(1));
+Check("two groups sharing a reset each warn once, without recording an ungrouped key that holds the other back",
+    sharedFirst.Count(a => a.Title.EndsWith("5h usage high", StringComparison.Ordinal)) == 2 && sharedAgain.Count == 0
+    && !File.ReadAllText(sharedPath).Contains("\"gemini-300-", StringComparison.Ordinal));
+var pipeGroup = AntigravityGroup.LimitId("|||");
+var pipePath = AlertsFile();
+IReadOnlyList<Snapshot> pipeResets = [new("gemini", now, now.AddMinutes(10), 10, 90, 300, ReportedWindows: [300], LimitId: pipeGroup, LimitName: "|||", ReportedSeries: [$"{pipeGroup}@300"])];
+new Alerts(pipePath).Evaluate(groupResets, pipeResets, now);
+Check("a punctuation-only Antigravity group name gets a separator-safe limit id whose reset reminder still fires",
+    pipeGroup == "antigravity:group-7c7c7c" && !pipeGroup.Contains('|') && !pipeGroup.Contains('@')
+    && new Alerts(pipePath).Evaluate(groupResets, pipeResets, now.AddMinutes(11)) is [{ Title: "Antigravity expected reset is due" }]);
+
+// A fetched reply is written only while nothing has changed under it.
+Check("a reply is written when the history, demo mode and provider are unchanged", DashboardWindow.CanPersist(3, 3, demoMode: false, providerEnabled: true));
+Check("a reply fetched before a history reset is not written after it", !DashboardWindow.CanPersist(3, 4, demoMode: false, providerEnabled: true));
+Check("a reply is not written in demo mode or after its provider is switched off",
+    !DashboardWindow.CanPersist(3, 3, demoMode: true, providerEnabled: true) && !DashboardWindow.CanPersist(3, 3, demoMode: false, providerEnabled: false));
+
+// Recommendations name the group that needs attention, even when it is listed second.
+var safeGeminiWeek = new QuotaWindow(Agy(GeminiGroup, 0, 20, agyWeek, 10_080), new ForecastAssessment(PaceStatus.Safe, 50, null));
+var riskyPartnerWeek = new QuotaWindow(Agy(PartnerGroup, 0, 60, agyWeek, 10_080), new ForecastAssessment(PaceStatus.Risky, 130, 30));
+var groupAdvice = Recommendations.For([(antigravityInfo, [safeGeminiWeek, riskyPartnerWeek])], now);
+Check("advice follows the most urgent Antigravity group and names it",
+    groupAdvice is [{ Status: PaceStatus.Risky, Provider: "Google Antigravity (Claude & GPT)" } groupLine] && groupLine.Message.StartsWith("Google Antigravity (Claude & GPT) weekly", StringComparison.Ordinal));
+
+// The cross-provider hint compares providers, never one Antigravity group with the other.
+var calmGeminiSession = new QuotaWindow(Agy(GeminiGroup, 0, 10, agySoon), new ForecastAssessment(PaceStatus.Safe, 30, null));
+var riskyPartnerSession = new QuotaWindow(Agy(PartnerGroup, 0, 60, agySoon), new ForecastAssessment(PaceStatus.Risky, 120, null));
+var calmCodexSession = new QuotaWindow(At(0, 5, now.AddHours(2), 300), new ForecastAssessment(PaceStatus.Safe, 20, null));
+var antigravityAlone = Recommendations.For([(antigravityInfo, [calmGeminiSession, riskyPartnerSession])], now);
+var acrossProviders = Recommendations.For([(codexInfo, [calmCodexSession]), (antigravityInfo, [calmGeminiSession, riskyPartnerSession])], now);
+Check("Antigravity never recommends itself for headroom against its own other group",
+    antigravityAlone is [{ Status: PaceStatus.Risky, Message: "Google Antigravity (Claude & GPT) 5h is risky. Lower effort or switch provider for routine edits." }]
+    && !antigravityAlone.Any(a => a.Message.Contains("headroom", StringComparison.Ordinal)));
+Check("another provider with headroom is suggested when an Antigravity group is risky",
+    acrossProviders.Any(a => a.Message == $"{codexInfo.Name} has more headroom right now. Consider it for routine edits.")
+    && acrossProviders.Any(a => a.Provider == "Google Antigravity (Claude & GPT)" && a.Status == PaceStatus.Risky)
+    && !acrossProviders.Any(a => a.Message.StartsWith("Google Antigravity has more headroom", StringComparison.Ordinal)));
+
+// The backtest scores each model group on its own history.
+var closedA = Enumerable.Range(0, 168).Select(h => new Snapshot("gemini", closedReset.AddHours(-h), closedReset, (168 - h) * 0.5, 100 - (168 - h) * 0.5, 10_080, LimitId: GeminiGroup, LimitName: "Gemini Models")).ToList();
+var closedB = Enumerable.Range(0, 168).Select(h => new Snapshot("gemini", closedReset.AddHours(-h), closedReset, (168 - h) * 0.25, 100 - (168 - h) * 0.25, 10_080, LimitId: PartnerGroup, LimitName: "Claude and GPT in Antigravity")).ToList();
+var groupScores = ForecastBacktest.Evaluate([.. closedA, .. closedB], now).Scores.Where(s => s.Method == "since window opened").ToList();
+Check("two model groups are backtested apart, with no error from each other's pace",
+    groupScores.Select(s => s.Provider).OrderBy(p => p, StringComparer.Ordinal).SequenceEqual(["gemini (Claude and GPT in Antigravity)", "gemini (Gemini Models)"])
+    && groupScores.All(s => s.Checkpoints == 3 && s.MeanAbsoluteError < 1e-6));
+
+// Settings: off by default, kept by a save, and an older file without it loads cleanly.
+var partnerSettings = Path.Combine(appData, "partner-settings.json");
+Check("partner models are hidden by default and the choice survives a save",
+    !new AppSettings().ShowAntigravityPartnerModels && new AppSettings { ShowAntigravityPartnerModels = true }.Save(partnerSettings)
+    && AppSettings.Load(partnerSettings).ShowAntigravityPartnerModels);
+
+// Export and diagnostics carry the model group.
+var groupExport = Path.Combine(appData, "groups.csv");
+var exportedGroups = HistoryTools.ExportCsv([Agy(GeminiGroup, 0, 15, agySoon) with { LimitName = "Models, \"beta\"" }], groupExport);
+Check("the CSV export names the model group, quoted where it needs to be",
+    exportedGroups && File.ReadAllLines(groupExport)[1].EndsWith(",high,antigravity:gemini-models,\"Models, \"\"beta\"\"\"", StringComparison.Ordinal));
+var groupDiagnostics = HistoryTools.Diagnostics(new AppSettings(), [AlertAgy(GeminiGroup, 20, agySoon), AlertAgy(PartnerGroup, 40, agySoon)], new Dictionary<string, string>(), now);
+Check("diagnostics list each model group and mark hidden partner models",
+    groupDiagnostics.Contains("antigravity partner models: off", StringComparison.Ordinal)
+    && groupDiagnostics.Contains("Gemini Models 5h used 20%", StringComparison.Ordinal)
+    && groupDiagnostics.Contains("Claude and GPT in Antigravity (hidden) 5h used 40%", StringComparison.Ordinal));
+
+// The WPF elements a page draws, read through the logical tree so nothing needs to be on screen.
+static IEnumerable<System.Windows.DependencyObject> Elements(System.Windows.DependencyObject root) =>
+    new[] { root }.Concat(System.Windows.LogicalTreeHelper.GetChildren(root).OfType<System.Windows.DependencyObject>().SelectMany(Elements));
+static List<string> Texts(IEnumerable<System.Windows.DependencyObject> elements) =>
+    elements.OfType<System.Windows.Controls.TextBlock>().Select(t => t.Text).ToList();
+static List<string> Buttons(IEnumerable<System.Windows.DependencyObject> elements) =>
+    elements.OfType<System.Windows.Controls.Button>().Select(b => b.Content as string).OfType<string>().ToList();
+static List<string> Segments(IEnumerable<System.Windows.DependencyObject> elements, string group) =>
+    elements.OfType<System.Windows.Controls.RadioButton>().Where(r => r.GroupName == group).Select(r => r.Content as string).OfType<string>().ToList();
+
+// Resetting the history mid-refresh queues one follow-up run, and the superseded run neither alerts nor draws.
+var gate = new RefreshGate();
+var idleReset = gate.Reset();
+gate.Start();
+var midReset = gate.Reset();
+var supersededRun = gate.Finish();
+gate.Start();
+var followUpRun = gate.Finish();
+Check("a reset mid-refresh queues a follow-up and skips the superseded run's alerts and drawing",
+    idleReset && !midReset && supersededRun == (true, false) && followUpRun == (false, true) && !gate.Running);
+
 // Demo mode shows example data and never writes to, or replaces, the saved history.
 var realLine = $$$"""{"provider":"codex","timestamp":"{{{DateTimeOffset.UtcNow.AddMinutes(-5):o}}}","resetAt":"{{{DateTimeOffset.UtcNow.AddHours(3):o}}}","usedPercent":12,"remainingPercent":88,"windowDurationMins":300}""";
 var storedHistory = Path.Combine(appData, "snapshots.ndjson");
@@ -615,6 +954,7 @@ File.WriteAllText(storedHistory, realLine + "\n");
 var before = File.ReadAllBytes(storedHistory);
 var filesBefore = Directory.GetFiles(appData).Length;
 var demoChecks = new List<(string, bool)>();
+var stripShowedLongWindow = AppSettings.Current.StripShowsLongWindow;
 var sta = new Thread(() =>
 {
     AppSettings.Current.DemoMode = true;
@@ -629,21 +969,88 @@ var sta = new Thread(() =>
             weekly.Forecast.Basis == ForecastBasis.UsualPattern && Scenarios.For("claude", weekly, "medium", false, DateTimeOffset.UtcNow).Count > 0));
         demoChecks.Add(("demo agents: Codex running two, Claude Code one, Gemini finished",
             AgentActivity.For("codex") == new AgentActivity.Reading(AgentState.Working, 2) && AgentActivity.For("claude").Count == 1 && AgentActivity.For("gemini").State == AgentState.Finished));
+        var demoNow = DateTimeOffset.UtcNow;
+        var visibleGroups = QuotaWindow.For("gemini", shown, demoNow, includePartnerGroups: AppSettings.Current.ShowAntigravityPartnerModels);
+        var geminiWeek = visibleGroups.SingleOrDefault(w => w.Latest.WindowDurationMins == 10_080);
+        demoChecks.Add(("the demo's Gemini Models week forecasts from its usual pattern, and partner models are hidden by default",
+            !AppSettings.Current.ShowAntigravityPartnerModels && visibleGroups.Count == 2 && visibleGroups.All(w => w.Latest.LimitId == "antigravity:gemini-models")
+            && geminiWeek?.Forecast is { Basis: ForecastBasis.UsualPattern, EvidenceStart: not null }
+            && Scenarios.For("gemini", geminiWeek, null, false, demoNow).Count == 0));
+        // The taskbar watches every group; by default it must show the same Gemini figures as the card.
+        var everyGroup = QuotaWindow.For("gemini", shown, demoNow, includePartnerGroups: true);
+        var visibleSession = visibleGroups.SingleOrDefault(w => w.Latest.WindowDurationMins == 300);
+        demoChecks.Add(("by default the demo's taskbar and Antigravity card show the same group and figures",
+            geminiWeek is not null && visibleSession is not null
+            && QuotaWindow.ForStrip(everyGroup, preferLongWindow: true)?.Latest is { } stripWeek
+            && stripWeek.LimitId == geminiWeek.Latest.LimitId && stripWeek.UsedPercent == geminiWeek.Latest.UsedPercent
+            && QuotaWindow.ForStrip(everyGroup, preferLongWindow: false)?.Latest is { } stripSession
+            && stripSession.LimitId == visibleSession.Latest.LimitId && stripSession.UsedPercent == visibleSession.Latest.UsedPercent));
+        // Antigravity stays calm, so the default forecast opens on Claude's week while the taskbar and card agree on Gemini Models.
+        var demoCards = ProviderInfo.All.Select(p => (p, QuotaWindow.For(p.Key, shown, demoNow, includePartnerGroups: false))).ToList();
+        demoChecks.Add(("the demo's Antigravity windows are all on pace, and the default forecast opens on Claude's week",
+            everyGroup.Count == 4 && everyGroup.All(w => w.Forecast.Status == PaceStatus.Safe)
+            && everyGroup.Where(w => w.Latest.WindowDurationMins == 10_080).All(w => w.Forecast.Basis == ForecastBasis.UsualPattern)
+            && QuotaWindow.ForStrip(everyGroup, preferLongWindow: false)?.Latest.LimitId == "antigravity:gemini-models"
+            && QuotaWindow.ForStrip(everyGroup, preferLongWindow: true)?.Latest.LimitId == "antigravity:gemini-models"
+            && ForecastCard.Pick(demoCards, null) is { Item1.Key: "claude", Item2.Latest.WindowDurationMins: 10_080 }));
+        AppSettings.Current.ShowAntigravityPartnerModels = true;
+        var allGroups = QuotaWindow.For("gemini", shown, demoNow, includePartnerGroups: true);
+        var partnerWeek = allGroups.SingleOrDefault(w => w.Latest.IsPartnerGroup && w.Latest.WindowDurationMins == 10_080);
+        demoChecks.Add(("switching partner models on shows both demo groups, each with its own forecast",
+            allGroups.Select(w => w.Latest.LimitId).Distinct().Count() == 2 && allGroups.Count == 4 && partnerWeek?.Forecast.Basis == ForecastBasis.UsualPattern));
+        AppSettings.Current.ShowAntigravityPartnerModels = false;
         demoChecks.Add(("demo mode cannot export history", !dashboard.ExportHistory(Path.Combine(appData, "demo-export.csv"))));
         demoChecks.Add(("demo mode cannot reset history", !dashboard.ResetHistory()));
         demoChecks.Add(("demo mode leaves the saved history, usage cache and alert record untouched",
             File.ReadAllBytes(storedHistory).AsSpan().SequenceEqual(before) && Directory.GetFiles(appData).Length == filesBefore));
+        // Last, since opening settings reads the saved history and so takes its lock file.
+        AppSettings.Current.ShowAntigravityPartnerModels = true;
+        var geminiInfo = ProviderInfo.All.Single(p => p.Key == "gemini");
+        var groupedCards = new List<(ProviderInfo, IReadOnlyList<QuotaWindow>)> { (geminiInfo, allGroups) };
+        var autoCard = Elements(ForecastCard.Build(groupedCards, shown, null, _ => { })).ToList();
+        var groupPills = Segments(autoCard, "forecast-group");
+        demoChecks.Add(("the forecast card offers one pill per model group and one per window of the group on show",
+            groupPills.SequenceEqual(["Gemini", "Claude & GPT"]) && Segments(autoCard, "forecast-window").SequenceEqual(["5h", "7d"])
+            && Texts(autoCard).Any(t => t.StartsWith("Google Antigravity ", StringComparison.Ordinal))
+            && Texts(autoCard).Contains("Auto · most at risk") && !Buttons(autoCard).Contains("Auto")));
+        var pinnedCard = Elements(ForecastCard.Build(groupedCards, shown, new ForecastFocus("gemini", 10_080, "antigravity:gemini-models"), _ => { })).ToList();
+        demoChecks.Add(("a pinned group shows the Auto button, not the auto badge",
+            Buttons(pinnedCard).Contains("Auto") && !Texts(pinnedCard).Contains("Auto · most at risk")));
+        var visibleCards = new List<(ProviderInfo, IReadOnlyList<QuotaWindow>)> { (geminiInfo, visibleGroups) };
+        var stalePin = Elements(ForecastCard.Build(visibleCards, shown, new ForecastFocus("gemini", 10_080, AntigravityGroup.PartnerId), _ => { })).ToList();
+        demoChecks.Add(("a pin on a hidden partner group shows as auto, not pinned",
+            Texts(stalePin).Contains("Auto · most at risk") && !Buttons(stalePin).Contains("Auto") && Segments(stalePin, "forecast-group").Count == 0));
+        var shownDashboard = new DashboardWindow();
+        var dashboardTexts = Texts(Elements(shownDashboard).ToList());
+        demoChecks.Add(("the Antigravity card heads each model group with its full name",
+            dashboardTexts.Contains("Gemini Models") && dashboardTexts.Contains(AntigravityGroup.PartnerName)));
+        AppSettings.Current.StripShowsLongWindow = true;
+        var stripTips = Elements(StripWindow.Cells(shown)).OfType<System.Windows.FrameworkElement>().Select(e => e.ToolTip as string).OfType<string>().ToList();
+        var compactTips = Elements(StripWindow.Cells(shown, size: StripSize.Compact)).OfType<System.Windows.FrameworkElement>().Select(e => e.ToolTip as string).OfType<string>().ToList();
+        var partnerLow = Elements(StripWindow.Cells([.. shown.Where(s => s.Provider != "gemini"),
+            new Snapshot("gemini", demoNow, demoNow.AddDays(3), 20, 80, 10_080, LimitId: "antigravity:gemini-models", LimitName: "Gemini Models"),
+            new Snapshot("gemini", demoNow, demoNow.AddDays(3), 60, 40, 10_080, LimitId: AntigravityGroup.PartnerId, LimitName: AntigravityGroup.PartnerName)]))
+            .OfType<System.Windows.FrameworkElement>().Select(e => e.ToolTip as string).OfType<string>().ToList();
+        demoChecks.Add(("the taskbar tooltip names the group shown briefly, without repeating Antigravity",
+            stripTips.Any(t => t.StartsWith("Google Antigravity · Gemini", StringComparison.Ordinal))
+            && compactTips.Any(t => t.StartsWith("Google Antigravity (Gemini): ", StringComparison.Ordinal))
+            && partnerLow.Any(t => t.StartsWith("Google Antigravity · Claude & GPT", StringComparison.Ordinal))
+            && !stripTips.Concat(compactTips).Concat(partnerLow).Any(t => t.Contains("in Antigravity", StringComparison.Ordinal))));
+        shownDashboard.OpenSettings();
+        demoChecks.Add(("the dashboard and settings draw with both model groups shown", shownDashboard.CurrentTrayText().StartsWith("Demo · ", StringComparison.Ordinal)));
+        shownDashboard.Close();
+        AppSettings.Current.ShowAntigravityPartnerModels = false;
         AppSettings.Current.DemoMode = false;
         demoChecks.Add(("turning demo mode off shows the saved readings again", dashboard.ReadSnapshots() is [{ Provider: "codex", UsedPercent: 12 }]));
     }
     catch (Exception exception) { demoChecks.Add(($"demo dashboard ran ({exception.GetType().Name}: {exception.Message})", false)); }
-    finally { AppSettings.Current.DemoMode = false; }
+    finally { AppSettings.Current.DemoMode = false; AppSettings.Current.ShowAntigravityPartnerModels = false; AppSettings.Current.StripShowsLongWindow = stripShowedLongWindow; }
 });
 sta.SetApartmentState(ApartmentState.STA);
 sta.Start();
 sta.Join();
 foreach (var (name, passed) in demoChecks) { Check(name, passed); }
-Check("the demo dashboard checks ran", demoChecks.Count == 7);
+Check("the demo dashboard checks ran", demoChecks.Count == 17);
 
 // The Start menu entry, in a scratch folder: written once, left alone when right, and moved when the app moves.
 StartMenu.Folder = Path.Combine(appData, "Programs");
