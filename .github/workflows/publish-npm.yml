@@ -126,7 +126,7 @@ jobs:
             assert.deepEqual(parse(["install", "--start", "--dir", "x"]), { start: true, help: false, dir: "x" });
             assert.throws(() => parse(["--force"]), /Unknown option/);
           '
-          npm --prefix windows/npm pack --dry-run
+          (cd windows/npm && npm pack --dry-run)
 
           PUBLISHED_VER="$(npm view "reservegauge@${VERSION}" version 2>/dev/null || true)"
           if [ "$PUBLISHED_VER" = "$VERSION" ]; then
