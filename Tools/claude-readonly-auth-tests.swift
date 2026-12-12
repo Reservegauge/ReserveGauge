@@ -40,7 +40,7 @@ extension ClaudeOAuthUsage {
             precondition(["/api/oauth/profile", "/api/oauth/usage"].contains(path))
             let json = path.hasSuffix("profile")
                 ? #"{"account":{"uuid":"11111111-1111-1111-1111-111111111111"},"organization":{"uuid":"22222222-2222-2222-2222-222222222222"}}"#
-                : #"{"five_hour":{"utilization":25,"resets_at":"2027-01-16T12:00:00Z"}}"#
+                : #"{"five_hour":{"utilization":25,"resets_at":"2027-01-16T12:00:00Z"},"cedar_ember":{"eligible":true,"grants":[{"resets_left":1,"ends_at":"2027-02-01T16:00:00+00:00"},{"resets_left":2,"ends_at":"2027-02-01T09:00:00Z"},{"resets_left":9,"ends_at":"2027-01-01T00:00:00Z"},{"resets_left":0,"ends_at":"2027-02-01T18:00:00Z"}]}}"#
             return (Data(json.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil), nil)
         }
         for expires in [now.timeIntervalSince1970 - 1, now.timeIntervalSince1970 + 60] {
@@ -53,10 +53,16 @@ extension ClaudeOAuthUsage {
         let (snapshots, status) = await ClaudeOAuthUsage.fixtureFetch(now: now, transport: transport)
         precondition(status == .ok(windows: 1) && snapshots.count == 1)
         precondition(snapshots[0].usedPercent == 25 && snapshots[0].accountKey != nil)
+        let grants = ClaudeOAuthUsage.lastResetGrants
+        let iso = ISO8601DateFormatter()
+        precondition(grants.map(\.count) == [2, 1] &&
+                     grants.map(\.expiresAt) == [iso.date(from: "2027-02-01T09:00:00Z"), iso.date(from: "2027-02-01T16:00:00Z")],
+                     "A quota GET must preserve the distinct expiry times of unspent, unexpired grants")
         precondition(requests.count == 2 && Shell.reads == 3, "Next poll must reread the CLI-owned credential")
         Shell.credential = "{}"
         let (missing, missingStatus) = await ClaudeOAuthUsage.fixtureFetch(now: now, transport: transport)
         precondition(missing.isEmpty && missingStatus == .noCredential && requests.count == 2)
+        precondition(ClaudeOAuthUsage.lastResetGrants.isEmpty, "A signed-out account must not retain reset grants")
         let weekly = #"{"utilization":25,"resets_at":"2027-01-16T12:00:00Z"}"#
         let active = #"{"utilization":50,"resets_at":"2027-01-15T12:00:00Z"}"#
         func quota(subscription: String, tier: String? = nil, short: String? = nil,

@@ -715,6 +715,10 @@ final class AppState: ObservableObject {
         let extra = !settings.demoMode && settings.enabledProviders.contains(.claude)
             ? (liveProviders[.claude] as? ClaudeProvider)?.extraUsage : nil
         if liveClaudeExtraUsage != extra { liveClaudeExtraUsage = extra; changed = true }
+        let grants = !settings.demoMode && settings.enabledProviders.contains(.claude)
+            ? (liveProviders[.claude] as? ClaudeProvider)?.resetGrants ?? [] : []
+        let activeGrants = grants.filter { ($0.expiresAt ?? .distantFuture) > now }
+        if liveClaudeResetGrants != activeGrants { liveClaudeResetGrants = activeGrants; changed = true }
         if quotaUnavailableReasons != bundle.quotaUnavailableReasons { quotaUnavailableReasons = bundle.quotaUnavailableReasons; changed = true }
         snapshotComputeCache = bundle.computeCache
         snapshotIndex = bundle.index
@@ -1850,6 +1854,15 @@ final class AppState: ObservableObject {
             return Double(s.reduce(0) { $0 + $1.tokens }) / Double(max(1, s.count))
         }
         return usageHistory.averageDailyTokens(provider)
+    }
+
+    @Published private var liveClaudeResetGrants: [ClaudeResetGrant] = []
+    var claudeResetGrants: [ClaudeResetGrant] {
+        guard !settings.demoMode, settings.enabledProviders.contains(.claude),
+              let provider = liveProviders[.claude] as? ClaudeProvider else { return [] }
+        let now = Date()
+        let grants = provider.resetGrants.filter { ($0.expiresAt ?? .distantFuture) > now }
+        return grants == liveClaudeResetGrants ? grants : []
     }
 
     /// Latest Claude overage (extra-usage) spend from the OAuth endpoint.

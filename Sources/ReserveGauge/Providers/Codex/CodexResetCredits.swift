@@ -69,7 +69,7 @@ struct CodexResetCreditsClient {
     }
 
     /// Parse "2026-07-12T02:09:32.344458Z" — drop fractional seconds (the count of
-    /// digits varies) and read UTC. We only ever show the calendar day.
+    /// digits varies) and read UTC.
     private static func parseDate(_ s: String) -> Date? {
         var trimmed = s
         if let dot = s.firstIndex(of: "."), s.hasSuffix("Z") {

@@ -1,5 +1,24 @@
 import Foundation
 
+struct ClaudeResetGrant: Equatable {
+    let count: Int
+    let expiresAt: Date?
+
+    static func parse(_ response: [String: Any], now: Date) -> [Self] {
+        guard let program = response["cedar_ember"] as? [String: Any],
+              program["eligible"] as? Bool == true,
+              let grants = program["grants"] as? [[String: Any]] else { return [] }
+        return grants.compactMap { grant in
+            guard let count = grant["resets_left"] as? Int, count > 0 else { return nil }
+            guard let value = grant["ends_at"], !(value is NSNull) else {
+                return Self(count: count, expiresAt: nil)
+            }
+            guard let date = value as? String, let expiry = JSONLines.parseDate(date), expiry > now else { return nil }
+            return Self(count: count, expiresAt: expiry)
+        }.sorted { ($0.expiresAt ?? .distantFuture) < ($1.expiresAt ?? .distantFuture) }
+    }
+}
+
 /// Live Claude quota via the same OAuth credential Claude Code stores in the
 /// macOS Keychain ("Claude Code-credentials"). This is what makes ReserveGauge
 /// sync for Desktop-app users who never render a terminal status line.
@@ -76,7 +95,7 @@ enum ClaudeOAuthUsage {
         subLock.lock(); defer { subLock.unlock() }
         guard identityToken == token else {
             _accountKey = nil
-            clearExtraUsage()
+            clearAccountUsage()
             return nil
         }
         return _accountKey
@@ -86,7 +105,7 @@ enum ClaudeOAuthUsage {
         subLock.lock()
         _subscriptionType = subscriptionType
         _rateLimitTier = rateLimitTier
-        if _accountKey != accountKey { clearExtraUsage() }
+        if _accountKey != accountKey { clearAccountUsage() }
         _accountKey = accountKey
         subLock.unlock()
     }
@@ -228,7 +247,7 @@ enum ClaudeOAuthUsage {
             // Only verified identity changes establish a new boundary. Reuse
             // persisted scope after relaunch or Claude Code credential renewal.
             if let verifiedScopeStart { identityStartedAt = verifiedScopeStart }
-            if identityToken != cred.accessToken || _accountKey != cred.accountKey { clearExtraUsage() }
+            if identityToken != cred.accessToken || _accountKey != cred.accountKey { clearAccountUsage() }
             identityToken = cred.accessToken
             _accountKey = cred.accountKey
             let liveSubscription = organization.flatMap { $0.hasPrefix("claude_") ? String($0.dropFirst(7)) : nil }
@@ -265,6 +284,8 @@ enum ClaudeOAuthUsage {
                 }
                 return reading
             }
+            let grants = cred.accountKey == nil ? [] : ClaudeResetGrant.parse(obj, now: now)
+            DispatchQueue.main.async { lastResetGrants = grants }
             parseExtraUsage(obj)
             // Privacy-safe shape log on first success so we can verify mapping.
             if case .none = lastStatusOnQueue, !snaps.isEmpty {
@@ -280,7 +301,10 @@ enum ClaudeOAuthUsage {
         lastStatusOnQueue = s
         DispatchQueue.main.async {
             lastStatus = s
-            if case .ok = s {} else { lastExtraUsage = nil }
+            if case .ok = s {} else {
+                lastExtraUsage = nil
+                lastResetGrants = []
+            }
             completion(snaps)
         }
     }
@@ -291,8 +315,13 @@ enum ClaudeOAuthUsage {
     /// Latest overage spend from a successful usage response (read on main).
     private(set) static var lastExtraUsage: ExtraUsage?
 
-    static func clearExtraUsage() {
-        DispatchQueue.main.async { lastExtraUsage = nil }
+    private(set) static var lastResetGrants: [ClaudeResetGrant] = []
+
+    private static func clearAccountUsage() {
+        DispatchQueue.main.async {
+            lastExtraUsage = nil
+            lastResetGrants = []
+        }
     }
 
     private static func parseExtraUsage(_ obj: [String: Any]) {

@@ -44,20 +44,17 @@ struct ProviderSummaryCard: View {
         return "Estimates unavailable: this team plan doesn't expose your individual Claude Code usage to the app."
     }
 
-    /// "Resets banked: 2 · expires 12 Jul, 28 Jul" — your saved Codex rate-limit
-    /// resets, each with its own expiry. Auto-redeem when you next hit a limit.
     @ViewBuilder
-    private func resetCreditsRow(_ rc: CodexResetCredits) -> some View {
-        let dates = rc.expiries.map { TimeFormatting.dayMonth($0) }
-        let expiry = dates.isEmpty ? "" : " · expires \(dates.joined(separator: ", "))"
-        HStack(spacing: 5) {
+    private func resetCreditsRow(_ text: String, help: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
             Image(systemName: "arrow.clockwise.circle")
                 .font(.system(size: 10))
                 .foregroundStyle(Theme.textTertiary)
-            Text("Resets banked: \(rc.availableCount)\(expiry)")
+            Text(text)
                 .font(.system(size: 10.5))
                 .foregroundStyle(Theme.textSecondary)
-                .help("Saved Codex rate-limit resets. They're used automatically when you next hit your limit.")
+                .fixedSize(horizontal: false, vertical: true)
+                .help(help)
             Spacer()
         }
         .padding(.leading, 2)
@@ -97,7 +94,26 @@ struct ProviderSummaryCard: View {
                     }
                 }
                 if provider == .codex, let rc = state.codexResetCredits, rc.availableCount > 0 {
-                    resetCreditsRow(rc)
+                    let dates = rc.expiries.map(TimeFormatting.dayMonthTime)
+                    let expiry = dates.isEmpty ? "" : " · expires \(dates.joined(separator: ", "))"
+                    resetCreditsRow("Resets banked: \(rc.availableCount)\(expiry)",
+                                    help: "Saved Codex rate-limit resets. They're used automatically when you next hit your limit.")
+                }
+                if provider == .claude {
+                    let grants = state.claudeResetGrants
+                    if !grants.isEmpty {
+                        let count = grants.reduce(0) { $0 + $1.count }
+                        let expiries = grants.compactMap { grant in
+                            grant.expiresAt.map {
+                                let time = TimeFormatting.dayMonthTime($0)
+                                if grants.count == 1 { return "expires \(time)" }
+                                return "\(grant.count) \(grant.count == 1 ? "expires" : "expire") \(time)"
+                            }
+                        }
+                        let detail = expiries.isEmpty ? "" : " · \(expiries.joined(separator: ", "))"
+                        resetCreditsRow("Resets banked: \(count)\(detail)",
+                                        help: "Use available resets in Claude under Settings, then Usage.")
+                    }
                 }
                 if provider == .claude, ClaudeOAuthUsage.isPooledAccount {
                     Text(pooledDisclaimer)

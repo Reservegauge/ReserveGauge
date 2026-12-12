@@ -5,7 +5,7 @@ enum TimeFormatting {
     /// different weeks are distinguishable. Keep intraday charts compact.
     static func chartTime(_ date: Date, span: TimeInterval) -> String {
         guard span >= 86400 else { return clock(date) }
-        return (span >= 365 * 86400 ? chartYearTime : chartDayTime).string(from: date)
+        return span >= 365 * 86400 ? chartYearTime.string(from: date) : dayMonthTime(date)
     }
 
     private static let chartDayTime: DateFormatter = {
@@ -73,11 +73,9 @@ enum TimeFormatting {
         return "\(wf.string(from: date)) \(time)"
     }
 
-    /// "12 Jul" — short day + month, locale-aware. For expiry dates.
-    static func dayMonth(_ date: Date) -> String {
-        let f = DateFormatter(); f.locale = .autoupdatingCurrent
-        f.setLocalizedDateFormatFromTemplate("d MMM")
-        return f.string(from: date)
+    /// Compact calendar date and local time, such as "12 Jul 14:30".
+    static func dayMonthTime(_ date: Date) -> String {
+        chartDayTime.string(from: date)
     }
 
     private static let resetTime: DateFormatter = {

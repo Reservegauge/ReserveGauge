@@ -15,13 +15,20 @@ final class ClaudeProvider: UsageProvider {
     private let fetchUsage: (@escaping ([UsageSnapshot]) -> Void) -> Void
     private let oauthStatus: () -> ClaudeOAuthUsage.Status?
     private let readExtraUsage: () -> ClaudeExtraUsage?
+    private let readResetGrants: () -> [ClaudeResetGrant]
     private let currentSettings: () -> ClaudeEstimator.CurrentSettings?
     private let currentAccountKey: () -> String?
     private var reportedExtraUsage: ClaudeExtraUsage?
-    private var extraUsageAccountKey: String?
+    private var usageAccountKey: String?
+    private var reportedResetGrants: [ClaudeResetGrant] = []
+
+    var resetGrants: [ClaudeResetGrant] {
+        guard active, let key = usageAccountKey, key == currentAccountKey() else { return [] }
+        return reportedResetGrants
+    }
 
     var extraUsage: ClaudeExtraUsage? {
-        guard active, let key = extraUsageAccountKey, key == currentAccountKey() else { return nil }
+        guard active, let key = usageAccountKey, key == currentAccountKey() else { return nil }
         return reportedExtraUsage
     }
 
@@ -29,11 +36,13 @@ final class ClaudeProvider: UsageProvider {
          fetchUsage: @escaping (@escaping ([UsageSnapshot]) -> Void) -> Void = { ClaudeOAuthUsage.fetch(completion: $0) },
          oauthStatus: @escaping () -> ClaudeOAuthUsage.Status? = { ClaudeOAuthUsage.lastStatus },
          readExtraUsage: @escaping () -> ClaudeExtraUsage? = { ClaudeOAuthUsage.lastExtraUsage },
+         readResetGrants: @escaping () -> [ClaudeResetGrant] = { ClaudeOAuthUsage.lastResetGrants },
          currentAccountKey: @escaping () -> String? = { ClaudeOAuthUsage.accountScope.key },
          currentSettings: @escaping () -> ClaudeEstimator.CurrentSettings? = { nil }) {
         self.fetchUsage = fetchUsage
         self.oauthStatus = oauthStatus
         self.readExtraUsage = readExtraUsage
+        self.readResetGrants = readResetGrants
         self.currentAccountKey = currentAccountKey
         self.currentSettings = currentSettings
         self.store = store
@@ -133,7 +142,8 @@ final class ClaudeProvider: UsageProvider {
     func stop() {
         active = false
         reportedExtraUsage = nil
-        extraUsageAccountKey = nil
+        reportedResetGrants = []
+        usageAccountKey = nil
         // Stopping the timer does not cancel an in-flight read; its generation is invalidated.
         needsPostResetRead = false
         generation = UUID()
@@ -157,7 +167,8 @@ final class ClaudeProvider: UsageProvider {
         // and read the current credential again before fetching a replacement.
         lastSeen = nil
         reportedExtraUsage = nil
-        extraUsageAccountKey = nil
+        reportedResetGrants = []
+        usageAccountKey = nil
         if fetching { needsPostResetRead = true; return }
         if case .httpError(429) = oauthStatus() { return }
         fetchOAuthUsage()
@@ -198,14 +209,17 @@ final class ClaudeProvider: UsageProvider {
                 return
             }
             let previousExtra = self.extraUsage
+            let previousGrants = self.resetGrants
             if case .ok = self.oauthStatus(), let key = snaps.first?.accountKey, key == self.currentAccountKey() {
                 self.reportedExtraUsage = self.readExtraUsage()
-                self.extraUsageAccountKey = key
+                self.reportedResetGrants = self.readResetGrants()
+                self.usageAccountKey = key
             } else {
                 self.reportedExtraUsage = nil
-                self.extraUsageAccountKey = nil
+                self.reportedResetGrants = []
+                self.usageAccountKey = nil
             }
-            let extraChanged = self.extraUsage != previousExtra
+            let accountUsageChanged = self.extraUsage != previousExtra || self.resetGrants != previousGrants
             guard !snaps.isEmpty else { self.onUpdate?([]); return }
             // Dedupe: append only on change, or as a >=5 min freshness heartbeat
             // (keeps the "live" label honest without bloating the store).
@@ -225,13 +239,13 @@ final class ClaudeProvider: UsageProvider {
                 if changed || stale { toWrite.append(s) }
             }
             guard !toWrite.isEmpty else {
-                if extraChanged { self.onUpdate?([]) }
+                if accountUsageChanged { self.onUpdate?([]) }
                 return
             }
             guard self.currentAccountKey() == account else { self.onUpdate?([]); return }
             self.store.append(toWrite)
             self.checkForUpdates()
-            if extraChanged { self.onUpdate?([]) }
+            if accountUsageChanged { self.onUpdate?([]) }
         }
     }
 
