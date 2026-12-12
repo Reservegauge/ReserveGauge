@@ -82,7 +82,7 @@ async function main(args) {
   console.log(`Downloading ReserveGauge ${pkg.version} (about 70 MB)...`);
   const exe = await install({ ...pkg.reservegauge, dir });
   console.log(`Installed and checksum verified: ${exe}`);
-  console.log("This preview is not code-signed and does not update itself.");
+  console.log("This preview is not code-signed. Later versions install from Check for updates in the dashboard.");
   if (options.start) {
     spawn(exe, [], { detached: true, stdio: "ignore" }).unref();
     console.log("Started. The readings appear on the taskbar.");
