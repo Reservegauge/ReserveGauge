@@ -30,6 +30,8 @@ final class UsageHistory: @unchecked Sendable {
         var size: Int
         var mtime: Double
         var fileNumber: UInt64?
+        // Older entries may have marked an unreadable file as consumed.
+        var verifiedRead: Bool?
         var provider: String
         var byDay: [String: Int]
         var byHour: [String: Int]?
@@ -68,7 +70,9 @@ final class UsageHistory: @unchecked Sendable {
     }
 
     private var cache: [String: FileAgg] = [:]
+    private var cacheNeedsSave = false
     private let cacheURL: URL
+    private let openTranscript: (URL) throws -> FileHandle
     // .utility so the background scan runs on efficiency cores (battery), while
     // sync reads from the main thread still inherit the caller's priority.
     private let queue: DispatchQueue
@@ -77,8 +81,10 @@ final class UsageHistory: @unchecked Sendable {
     init(cacheDirectory: URL = LocalFileStore.baseDirectory,
          homeDirectory: URL = URL(fileURLWithPath: NSHomeDirectory()),
          timeZone: @escaping () -> TimeZone = { .current },
-         queue: DispatchQueue = DispatchQueue(label: "reservegauge.usagehistory", qos: .utility)) {
+         queue: DispatchQueue = DispatchQueue(label: "reservegauge.usagehistory", qos: .utility),
+         openTranscript: @escaping (URL) throws -> FileHandle = { try FileHandle(forReadingFrom: $0) }) {
         self.queue = queue
+        self.openTranscript = openTranscript
         self.cacheURL = cacheDirectory.appendingPathComponent("usage-history-cache.json")
         self.homeDirectory = homeDirectory
         self.timeZone = timeZone
@@ -179,7 +185,11 @@ final class UsageHistory: @unchecked Sendable {
 
     private func scan(providers: Set<Provider>) {
         let zone = timeZone().identifier
-        if cachedTimeZone != zone { cache.removeAll(); cachedTimeZone = zone }
+        if cachedTimeZone != zone {
+            cache.removeAll()
+            cachedTimeZone = zone
+            cacheNeedsSave = true
+        }
         let cutoff = Date().addingTimeInterval(-Double(lookbackDays) * 86_400)
         var live = Set<String>()
 
@@ -187,15 +197,29 @@ final class UsageHistory: @unchecked Sendable {
             let files = provider == .codex ? codexFiles() : claudeFiles()
             for url in files {
                 let path = url.path
-                guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-                      let size = (attrs[.size] as? Int),
-                      let mod = (attrs[.modificationDate] as? Date) else { continue }
-                if mod < cutoff { continue }
                 live.insert(path)
+                guard var attrs = try? FileManager.default.attributesOfItem(atPath: path) else { continue }
+                var transcript = url
+                if attrs[.type] as? FileAttributeType == .typeSymbolicLink {
+                    transcript = url.resolvingSymlinksInPath()
+                    guard let target = try? FileManager.default.attributesOfItem(atPath: transcript.path) else { continue }
+                    attrs = target
+                }
+                guard let size = attrs[.size] as? Int,
+                      let mod = attrs[.modificationDate] as? Date else { continue }
+                if mod < cutoff {
+                    live.remove(path)
+                    continue
+                }
                 let modTS = mod.timeIntervalSince1970
                 let fileNumber = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
-                if let cached = cache[path], cached.size == size, cached.mtime == modTS, cached.fileNumber == fileNumber,
-                   cached.byMinute != nil {
+                let compatible = cache[path].flatMap { cached -> FileAgg? in
+                    guard cached.verifiedRead == true, cached.provider == provider.rawValue,
+                          cached.fileNumber == fileNumber, cached.byMinute != nil,
+                          let offset = cached.parsedBytes, offset >= 0, offset <= cached.size else { return nil }
+                    return cached
+                }
+                if let cached = compatible, cached.size == size, cached.mtime == modTS {
                     continue   // unchanged
                 }
                 func aggregate(_ text: String, seen: [String: ClaudeUsage] = [:]) -> Aggregate {
@@ -204,8 +228,8 @@ final class UsageHistory: @unchecked Sendable {
                 // Append-only growth: parse ONLY the newly-appended bytes and merge
                 // into the cached aggregates. This keeps an actively-growing 40MB+
                 // transcript at near-zero per-scan cost (was a full re-parse each time).
-                if let cached = cache[path], cached.fileNumber == fileNumber, let pb = cached.parsedBytes, size > pb,
-                   let inc = newText(url, from: pb), !inc.text.isEmpty {
+                if let cached = compatible, let offset = cached.parsedBytes, size > cached.size {
+                    guard let inc = newText(transcript, from: offset, to: size) else { continue }
                     let part = aggregate(inc.text, seen: cached.claudeUsage ?? [:])
                     var merged = cached
                     for (k, v) in part.day { merged.byDay[k, default: 0] += v }
@@ -218,19 +242,23 @@ final class UsageHistory: @unchecked Sendable {
                     merged.claudeUsage = part.seen
                     merged.size = size; merged.mtime = modTS; merged.parsedBytes = inc.end
                     cache[path] = merged
+                    cacheNeedsSave = true
                     continue
                 }
                 // Cold, shrunk, or rewritten: full parse.
-                let whole = newText(url, from: 0)
-                let agg = aggregate(whole?.text ?? "")
-                cache[path] = FileAgg(size: size, mtime: modTS, fileNumber: fileNumber, provider: provider.rawValue,
-                                      byDay: agg.day, byHour: agg.hour, byDayCost: agg.cost,
-                                      byMinute: agg.minute, parsedBytes: whole?.end ?? size,
+                guard let whole = newText(transcript, from: 0, to: size) else { continue }
+                let agg = aggregate(whole.text)
+                cache[path] = FileAgg(size: size, mtime: modTS, fileNumber: fileNumber, verifiedRead: true,
+                                      provider: provider.rawValue, byDay: agg.day, byHour: agg.hour, byDayCost: agg.cost,
+                                      byMinute: agg.minute, parsedBytes: whole.end,
                                       claudeUsage: agg.seen, costByMinute: agg.minuteCost)
+                cacheNeedsSave = true
             }
         }
         // Drop cache entries for files no longer in the recent window.
-        cache = cache.filter { live.contains($0.key) }
+        let stale = cache.keys.filter { !live.contains($0) }
+        for path in stale { cache.removeValue(forKey: path) }
+        if !stale.isEmpty { cacheNeedsSave = true }
     }
 
     private func recompute() {
@@ -631,16 +659,23 @@ final class UsageHistory: @unchecked Sendable {
         }
     }
 
-    /// Read complete lines from `offset` to EOF of an append-only file: returns
-    /// whole-line text and the absolute offset just past the last newline (any
-    /// partial trailing line is left for the next scan). nil only on open error.
-    private func newText(_ url: URL, from offset: Int) -> (text: String, end: Int)? {
-        guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? fh.close() }
-        if offset > 0 { try? fh.seek(toOffset: UInt64(offset)) }
-        guard let data = try? fh.readToEnd(), let lastNL = data.lastIndex(of: 0x0A) else { return ("", offset) }
-        let complete = data[...lastNL]
-        return (String(decoding: complete, as: UTF8.self), offset + complete.count)
+    /// Read up to the observed file size. Commit complete lines only, leaving
+    /// an unfinished final line for the next append. A failed or short read
+    /// leaves both the previous aggregate and the previous offset untouched.
+    private func newText(_ url: URL, from offset: Int, to size: Int) -> (text: String, end: Int)? {
+        guard let handle = try? openTranscript(url) else { return nil }
+        defer { try? handle.close() }
+        do {
+            if offset > 0 { try handle.seek(toOffset: UInt64(offset)) }
+            let count = size - offset
+            guard count > 0 else { return ("", offset) }
+            guard let data = try handle.read(upToCount: count), data.count == count else { return nil }
+            guard let lastNewline = data.lastIndex(of: 0x0A) else { return ("", offset) }
+            let complete = data[...lastNewline]
+            return (String(decoding: complete, as: UTF8.self), offset + complete.count)
+        } catch {
+            return nil
+        }
     }
 
     private func int(_ any: Any?) -> Int {
@@ -678,7 +713,13 @@ final class UsageHistory: @unchecked Sendable {
     }
 
     private func saveCache() {
-        guard let data = try? JSONEncoder().encode(PersistedCache(version: 2, timeZone: cachedTimeZone, files: cache)) else { return }
-        try? data.write(to: cacheURL, options: .atomic)
+        guard cacheNeedsSave else { return }
+        do {
+            let data = try JSONEncoder().encode(PersistedCache(version: 2, timeZone: cachedTimeZone, files: cache))
+            try data.write(to: cacheURL, options: .atomic)
+            cacheNeedsSave = false
+        } catch {
+            // Retry the pending write even if the next scan finds no changes.
+        }
     }
 }
