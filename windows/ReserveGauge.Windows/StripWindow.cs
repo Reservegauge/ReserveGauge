@@ -157,9 +157,10 @@ public sealed class StripWindow : Window
                 _ => (latest is null ? percent : $"{percent} {settings.Noun}", reset is null ? window : $"{window} · {reset}"),
             };
             // The smaller looks move what they leave out into the tooltip.
+            var resetsAt = latest is null || latest.ResetAt <= DateTimeOffset.UtcNow ? "" : $" · resets {ResetTimes.When(latest.ResetAt, DateTimeOffset.Now)}";
             var tip = latest is null || size is StripSize.Full or StripSize.Auto
-                ? named is null ? provider.Name : $"{provider.Name} · {named}"
-                : $"{provider.Name}{(named is null ? "" : $" ({named})")}: {percent} {settings.Noun} · {window} · {reset}";
+                ? (named is null ? provider.Name : $"{provider.Name} · {named}") + resetsAt
+                : $"{provider.Name}{(named is null ? "" : $" ({named})")}: {percent} {settings.Noun} · {window} · {reset}{resetsAt}";
             // As on the Mac's menu bar, a mark takes its colour, and the rising tide, only while that provider's agents work.
             var activity = AgentActivity.For(provider.Key);
             // "Show activity on the taskbar" off keeps every mark still and neutral, as the Mac's menu bar setting.

@@ -21,8 +21,11 @@ internal static class ProviderFetcher
 
     internal static async Task<(List<Snapshot> Snapshots, string Status)> FetchClaudeAsync()
     {
+        // Saved resets are cleared on every failure, so a stale or other account's grants never stay on screen.
+        Banked.Claude.Clear();
         var (token, problem) = await ClaudeSignIn.TokenAsync(Path.Combine(Home, ".claude", ".credentials.json"), ClaudeSignIn.RenewWithClaudeCodeAsync, DateTimeOffset.UtcNow);
         if (token is null) { return ([], problem); }
+        var account = Banked.ClaudeAccountKey();
 
         using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.anthropic.com/api/oauth/usage");
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -34,6 +37,8 @@ internal static class ProviderFetcher
             using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
             var snapshots = ParseClaudeUsage(document.RootElement, DateTimeOffset.UtcNow);
             ClaudeOverage = ExtraUsage.Parse(document.RootElement);
+            // Only when the sign-in is still the account the reply was read for.
+            Banked.Claude.Apply(account, Banked.ClaudeAccountKey(), BankedResets.ParseClaude(document.RootElement, DateTimeOffset.UtcNow), succeeded: true);
             if (snapshots.Count > 0) { return (snapshots, "ok"); }
             return ([], IsAllIdle(document.RootElement) ? "No active Claude usage window." : "Claude usage had an unrecognised shape.");
         }

@@ -67,6 +67,78 @@ Check("the update check offers the newest published Windows preview",
     Updates.Compare(releaseList.RootElement, new Version(0, 1, 7)) is { Message: "Version 0.1.10 is available.", Page: "https://github.com/Reservegauge/ReserveGauge/releases/tag/windows-v0.1.10-preview.1", Latest: false } newer && newer.Newer == new Version(0, 1, 10));
 Check("the newest preview is not offered an update",
     Updates.Compare(releaseList.RootElement, new Version(0, 1, 10)) is { Message: "You have the latest version.", Page: null, Newer: null, Latest: true });
+Check("a release without a published checksum is offered as a download page only", Updates.Compare(releaseList.RootElement, new Version(0, 1, 7)).Package is null);
+
+// In-place updates: a scratch install folder, a ZIP built here, and a stand-in for starting the new copy.
+var goodDigest = new string('a', 64);
+using var assetList = JsonDocument.Parse($$"""
+    [{"tag_name":"windows-v0.1.16-preview.1","draft":false,"assets":[{"name":"other.zip","digest":"sha256:{{new string('b', 64)}}","size":5,"browser_download_url":"https://evil.example/x.zip"},
+    {"name":"ReserveGauge-Windows-preview.zip","digest":"sha256:{{goodDigest.ToUpperInvariant()}}","size":1234,"browser_download_url":"https://evil.example/app.zip"}]},
+    {"tag_name":"windows-v0.1.15-preview.1","draft":false,"assets":[]}]
+    """);
+Check("the update installs the named ZIP from an address built from the tag, never one taken from the reply",
+    Updates.Compare(assetList.RootElement, new Version(0, 1, 15)).Package is { } offered
+    && offered.Url == "https://github.com/Reservegauge/ReserveGauge/releases/download/windows-v0.1.16-preview.1/ReserveGauge-Windows-preview.zip"
+    && offered.Sha256 == goodDigest && offered.Size == 1234);
+using var badDigest = JsonDocument.Parse("""[{"tag_name":"windows-v0.1.16-preview.1","draft":false,"assets":[{"name":"ReserveGauge-Windows-preview.zip","digest":"md5:abc","size":10}]}]""");
+Check("a checksum that is not SHA-256 is not trusted", Updates.Compare(badDigest.RootElement, new Version(0, 1, 15)).Package is null);
+Check("only the published ReserveGauge.exe replaces itself, never a development build",
+    Updates.IsPublishedApp(@"C:\Users\me\AppData\Local\Programs\ReserveGauge\ReserveGauge.exe") && !Updates.IsPublishedApp(@"C:\src\bin\Release\ReserveGauge.Windows.exe"));
+
+byte[] ZipOf(params (string Name, string Text)[] files)
+{
+    using var memory = new MemoryStream();
+    using (var archive = new System.IO.Compression.ZipArchive(memory, System.IO.Compression.ZipArchiveMode.Create, leaveOpen: true))
+    {
+        foreach (var (name, text) in files)
+        {
+            using var writer = new StreamWriter(archive.CreateEntry(name).Open());
+            writer.Write(text);
+        }
+    }
+    return memory.ToArray();
+}
+(string Folder, string Staging) FreshInstall(string name)
+{
+    var folder = Path.Combine(appData, name, "app");
+    Directory.CreateDirectory(folder);
+    File.WriteAllText(Path.Combine(folder, "ReserveGauge.exe"), "old app");
+    File.WriteAllText(Path.Combine(folder, "LICENSE.txt"), "old licence");
+    return (folder, Path.Combine(appData, name, "update"));
+}
+Updates.Package PackageFor(byte[] zip) => new("https://example.invalid/app.zip", Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(zip)), zip.Length);
+Func<Stream, Task> Serve(byte[] bytes) => stream => stream.WriteAsync(bytes).AsTask();
+var release = ZipOf(("ReserveGauge.exe", "new app"), ("LICENSE.txt", "new licence"), ("NOTICE.txt", "new notice"));
+
+var (okFolder, okStaging) = FreshInstall("update-ok");
+string? launched = null;
+var okProblem = await Updates.Install(PackageFor(release), okFolder, okStaging, Serve(release), exe => { launched = exe; return true; });
+Check("a checked update replaces the app and its licences, keeps the old files until it starts, and starts the new copy",
+    okProblem is null && File.ReadAllText(Path.Combine(okFolder, "ReserveGauge.exe")) == "new app" && File.ReadAllText(Path.Combine(okFolder, "NOTICE.txt")) == "new notice"
+    && File.ReadAllText(Path.Combine(okFolder, "ReserveGauge.exe.old")) == "old app" && launched == Path.Combine(okFolder, "ReserveGauge.exe") && !Directory.Exists(okStaging));
+Updates.CleanUp(okFolder);
+Check("the new copy removes the files it replaced", Directory.GetFiles(okFolder, "*.old").Length == 0 && File.Exists(Path.Combine(okFolder, "ReserveGauge.exe")));
+
+bool Untouched(string folder) => File.ReadAllText(Path.Combine(folder, "ReserveGauge.exe")) == "old app" && File.ReadAllText(Path.Combine(folder, "LICENSE.txt")) == "old licence"
+    && Directory.GetFiles(folder).Length == 2;
+var (tamperedFolder, tamperedStaging) = FreshInstall("update-tampered");
+var tampered = ZipOf(("ReserveGauge.exe", "other app"));
+var tamperedLaunched = false;
+var tamperedProblem = await Updates.Install(PackageFor(release) with { Size = tampered.Length }, tamperedFolder, tamperedStaging, Serve(tampered), _ => tamperedLaunched = true);
+Check("a download that does not match the published checksum installs nothing", tamperedProblem is not null && tamperedProblem.Contains("checksum") && Untouched(tamperedFolder) && !tamperedLaunched && !Directory.Exists(tamperedStaging));
+var (shortFolder, shortStaging) = FreshInstall("update-short");
+Check("an incomplete download installs nothing",
+    await Updates.Install(PackageFor(release), shortFolder, shortStaging, Serve(release[..^10]), _ => true) is { } shortProblem && shortProblem.Contains("incomplete") && Untouched(shortFolder));
+var (strangeFolder, strangeStaging) = FreshInstall("update-strange");
+var nested = ZipOf(("ReserveGauge.exe", "new app"), (@"..\escape.txt", "x"));
+var noApp = ZipOf(("LICENSE.txt", "new licence"));
+Check("a ZIP with folders or without ReserveGauge.exe installs nothing",
+    await Updates.Install(PackageFor(nested), strangeFolder, strangeStaging, Serve(nested), _ => true) is not null
+    && await Updates.Install(PackageFor(noApp), strangeFolder, strangeStaging, Serve(noApp), _ => true) is not null
+    && Untouched(strangeFolder) && !File.Exists(Path.Combine(appData, "update-strange", "escape.txt")));
+var (failFolder, failStaging) = FreshInstall("update-no-start");
+Check("if the new copy cannot start, the old files are put back and the current copy keeps running",
+    await Updates.Install(PackageFor(release), failFolder, failStaging, Serve(release), _ => false) is { } startProblem && startProblem.Contains("kept") && Untouched(failFolder));
 
 // Grok accounts on unified billing report a weekly credit percentage; their monthly view reads zero allowance.
 using var grokWeekly = JsonDocument.Parse("""{"config":{"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","start":"2026-11-27T20:10:29Z","end":"2026-12-04T20:10:29Z"},"creditUsagePercent":2}}""");
@@ -1060,6 +1132,94 @@ var made = StartMenu.Ensure(oldCopy);
 Check("a missing Start menu entry is created for the app", made && string.Equals(StartMenu.Target(StartMenu.ShortcutPath), oldCopy, StringComparison.OrdinalIgnoreCase));
 Check("a correct Start menu entry is left alone", !StartMenu.Ensure(oldCopy));
 Check("the Start menu entry follows the app to a new folder", StartMenu.Ensure(newCopy) && string.Equals(StartMenu.Target(StartMenu.ShortcutPath), newCopy, StringComparison.OrdinalIgnoreCase));
+
+// Reset times and saved resets. A fixed zone and culture, so the checks do not depend on this PC's settings.
+var gb = System.Globalization.CultureInfo.GetCultureInfo("en-GB");
+var us = System.Globalization.CultureInfo.GetCultureInfo("en-US");
+var utc = TimeZoneInfo.Utc;
+var plusTwo = TimeZoneInfo.CreateCustomTimeZone("rg-test+2", TimeSpan.FromHours(2), "UTC+2", "UTC+2");
+var monday = new DateTimeOffset(2026, 6, 8, 10, 0, 0, TimeSpan.Zero); // Monday 8 June 2026
+string ResetWhen(DateTimeOffset at, System.Globalization.CultureInfo? culture = null, TimeZoneInfo? zone = null, DateTimeOffset? from = null) =>
+    ResetTimes.When(at, from ?? monday, zone ?? utc, culture ?? gb);
+Check("a reset later today reads \"21:00 today\"", ResetWhen(monday.AddHours(11)) == "21:00 today");
+Check("a reset tomorrow reads \"21:00 tomorrow\"", ResetWhen(monday.AddHours(35)) == "21:00 tomorrow");
+Check("a reset within the next 7 days reads \"Wed 21:00\"", ResetWhen(monday.AddHours(59)) == "Wed 21:00");
+Check("a reset 7 or more days ahead reads \"Mon 15 Jun 09:00\" and \"Wed 17 Jun 21:00\"",
+    ResetWhen(new DateTimeOffset(2026, 6, 15, 9, 0, 0, TimeSpan.Zero)) == "Mon 15 Jun 09:00" && ResetWhen(new DateTimeOffset(2026, 6, 17, 21, 0, 0, TimeSpan.Zero)) == "Wed 17 Jun 21:00");
+Check("a 12-hour locale reads \"9:00 PM today\"", ResetWhen(monday.AddHours(11), us) == "9:00 PM today");
+Check("today and tomorrow follow calendar days, not 24 hours",
+    ResetWhen(new DateTimeOffset(2026, 6, 9, 0, 10, 0, TimeSpan.Zero), from: new DateTimeOffset(2026, 6, 8, 23, 50, 0, TimeSpan.Zero)) == "00:10 tomorrow");
+Check("a reset a moment either side of the minute shows the same time",
+    ResetWhen(new DateTimeOffset(2026, 6, 8, 20, 59, 59, 769, TimeSpan.Zero)) == "21:00 today" && ResetWhen(new DateTimeOffset(2026, 6, 8, 21, 0, 0, 351, TimeSpan.Zero)) == "21:00 today"
+    && ResetTimes.Expiry(new DateTimeOffset(2026, 7, 12, 14, 29, 59, 900, TimeSpan.Zero), utc, gb) == "12 Jul 14:30");
+Check("otherwise a time is cut to the minute, as the account pages show it, so an expiry never reads later than it is",
+    ResetTimes.Expiry(new DateTimeOffset(2026, 12, 12, 22, 22, 46, 873, TimeSpan.Zero), utc, gb) == "12 Dec 22:22"
+    && ResetTimes.Expiry(new DateTimeOffset(2026, 12, 26, 5, 54, 58, 203, TimeSpan.Zero), utc, gb) == "26 Dec 05:54");
+Check("times are local: 23:30 UTC is 01:30 tomorrow at UTC+2", ResetWhen(monday.AddHours(13.5), zone: plusTwo) == "01:30 tomorrow");
+
+var expectedExpiry = new DateTimeOffset(2026, 7, 12, 2, 9, 32, TimeSpan.Zero);
+bool SameSecond(DateTimeOffset? at) => at is { } a && a.ToUnixTimeSeconds() == expectedExpiry.ToUnixTimeSeconds();
+Check("expiry times parse with 0, 1, 6 and 9 decimal places and with an offset",
+    SameSecond(ResetTimes.ParseIso("2026-07-12T02:09:32Z")) && SameSecond(ResetTimes.ParseIso("2026-07-12T02:09:32.3Z"))
+    && SameSecond(ResetTimes.ParseIso("2026-07-12T02:09:32.344458Z")) && SameSecond(ResetTimes.ParseIso("2026-07-12T02:09:32.123456789Z"))
+    && SameSecond(ResetTimes.ParseIso("2026-07-12T04:09:32.5+02:00")));
+Check("an unreadable or missing expiry is null", ResetTimes.ParseIso("soon") is null && ResetTimes.ParseIso(null) is null && ResetTimes.ParseIso("") is null);
+
+BankedResets? CodexBanked(string json) { using var d = JsonDocument.Parse(json); return BankedResets.ParseCodex(d.RootElement); }
+BankedResets? ClaudeBanked(string json, DateTimeOffset at) { using var d = JsonDocument.Parse(json); return BankedResets.ParseClaude(d.RootElement, at); }
+var codexCredits = CodexBanked("""
+    {"credits":[{"status":"available","expires_at":"2026-07-28T09:00:00.1Z"},{"status":"used","expires_at":"2026-06-01T00:00:00Z"},
+    {"status":"available","expires_at":"2026-07-12T14:30:00.344458Z"},{"status":"expired","expires_at":"2026-05-01T00:00:00Z"},{"expires_at":"2026-06-02T00:00:00Z"}]}
+    """);
+Check("Codex keeps only available credits, counts them without available_count, and sorts expiries soonest first",
+    codexCredits is { Count: 2, Grants: [{ ExpiresAt: { } creditSoonest }, { ExpiresAt: { } creditLater }] } && creditSoonest < creditLater && creditSoonest.Day == 12 && creditLater.Day == 28);
+Check("the saved-reset line reads in local time, as the Mac words it",
+    codexCredits?.Line(utc, gb) == "Resets banked: 2 · expires 12 Jul 14:30, 28 Jul 09:00"
+    && codexCredits?.Line(plusTwo, gb) == "Resets banked: 2 · expires 12 Jul 16:30, 28 Jul 11:00");
+Check("Codex's available_count wins over the listed credits", CodexBanked("""{"available_count":3,"credits":[{"status":"available","expires_at":"2026-07-12T14:30:00Z"}]}""") is { Count: 3, Grants.Count: 1 });
+Check("no saved resets shows no line", CodexBanked("""{"credits":[{"status":"used","expires_at":"2026-07-12T14:30:00Z"}]}""")?.Line(utc, gb) is null
+    && CodexBanked("""{"available_count":0}""")?.Line(utc, gb) is null && CodexBanked("[]") is null);
+
+var claudeAt = new DateTimeOffset(2026, 7, 1, 12, 0, 0, TimeSpan.Zero);
+var claudeGrants = ClaudeBanked("""
+    {"seven_day":{"utilization":5,"resets_at":"2026-07-03T00:00:00Z"},"cedar_ember":{"eligible":true,"grants":[
+    {"resets_left":1,"ends_at":"2026-07-28T09:00:00Z"},{"resets_left":0,"ends_at":"2026-07-05T00:00:00Z"},{"resets_left":2,"ends_at":"2026-07-12T14:30:00.5Z"},
+    {"resets_left":1,"ends_at":null},{"resets_left":3,"ends_at":"2026-06-30T00:00:00Z"},{"resets_left":"1","ends_at":"2026-07-20T00:00:00Z"}]}}
+    """, claudeAt);
+Check("Claude keeps grants with resets left that have not expired, soonest first and never-expiring last",
+    claudeGrants is { Count: 4, Grants: [{ Count: 2, ExpiresAt: { Day: 12 } }, { Count: 1, ExpiresAt: { Day: 28 } }, { Count: 1, ExpiresAt: null }] });
+Check("a Claude grant line shows each grant's resets and a grant that never expires",
+    claudeGrants?.Line(utc, gb) == "Resets banked: 4 · expires 12 Jul 14:30 ×2, 28 Jul 09:00, no expiry");
+Check("Claude saved resets are used only when eligible is true",
+    ClaudeBanked("""{"cedar_ember":{"eligible":false,"grants":[{"resets_left":1,"ends_at":null}]}}""", claudeAt) is null
+    && ClaudeBanked("""{"cedar_ember":{"grants":[{"resets_left":1,"ends_at":null}]}}""", claudeAt) is null
+    && ClaudeBanked("""{"seven_day":{"utilization":5}}""", claudeAt) is null);
+Check("an eligible Claude account with no grants left shows no line",
+    ClaudeBanked("""{"cedar_ember":{"eligible":true,"grants":[{"resets_left":0,"ends_at":null}]}}""", claudeAt) is { Count: 0 } empty && empty.Line(utc, gb) is null);
+
+var store = new BankedResetStore();
+var grantsA = new BankedResets(1, [new BankedGrant(null, 1)]);
+store.Apply("account-a", "account-a", grantsA, succeeded: true);
+Check("saved resets show for the account they were read for", store.For("account-a") == grantsA);
+Check("another account never sees them, and they stay cleared after switching back", store.For("account-b") is null && store.For("account-a") is null);
+store.Apply("account-a", "account-a", grantsA, succeeded: true);
+store.Apply("account-a", "account-a", null, succeeded: false);
+Check("a failed fetch clears them", store.For("account-a") is null);
+store.Apply("account-a", "account-b", grantsA, succeeded: true);
+Check("a reply read while the sign-in changed is not kept", store.For("account-a") is null && store.For("account-b") is null);
+store.Apply(null, null, grantsA, succeeded: true);
+Check("without a known account nothing is shown", store.For(null) is null);
+
+(string Token, string Account, string Key)? CodexKey(string json) { using var d = JsonDocument.Parse(json); return Banked.CodexAuth(d.RootElement); }
+Check("the Codex account key is the account id, or a token hash that does not hold the token",
+    CodexKey("""{"tokens":{"access_token":"tok-123","account_id":"acct-9"}}""") is { Key: "account:acct-9" }
+    && CodexKey("""{"tokens":{"access_token":"tok-123"}}""") is { Key: var hashed } && hashed.StartsWith("token:", StringComparison.Ordinal) && !hashed.Contains("tok-123")
+    && CodexKey("""{"tokens":{}}""") is null);
+string? ClaudeKey(string json) { using var d = JsonDocument.Parse(json); return Banked.ClaudeAccount(d.RootElement); }
+Check("the Claude account key changes with the account or organisation",
+    ClaudeKey("""{"oauthAccount":{"accountUuid":"u1","organizationUuid":"o1"}}""") == "u1/o1"
+    && ClaudeKey("""{"oauthAccount":{"accountUuid":"u1","organizationUuid":"o2"}}""") == "u1/o2"
+    && ClaudeKey("""{"oauthAccount":{}}""") is null && ClaudeKey("{}") is null);
 
 Directory.Delete(appData, recursive: true);
 Console.WriteLine(failures == 0 ? "All checks passed." : $"{failures} check(s) failed.");

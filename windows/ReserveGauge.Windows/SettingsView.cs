@@ -113,7 +113,7 @@ internal static class SettingsView
             ?? "Keeps a Claude Code turn showing as working through long, quiet steps, and stops it when the turn ends. Adds small hooks to Claude Code's settings; turning this off removes them.",
             11, hookProblem is null ? Theme.Tertiary : Theme.Watch), 5, 10));
         general.Children.Add(Rule());
-        general.Children.Add(UpdateRow());
+        general.Children.Add(UpdateRow(owner));
         into.Children.Add(Theme.CardOf(general));
 
         into.Children.Add(Theme.CardOf(AlertsSection(settings, changed)));
@@ -230,22 +230,29 @@ internal static class SettingsView
     private static string? hookProblem;
     private static bool confirmingReset, resetFailed, exportFailed;
 
-    private static DockPanel UpdateRow()
+    private static DockPanel UpdateRow(DashboardWindow owner)
     {
         var row = new DockPanel { LastChildFill = true };
         var words = Theme.Label("", 11.5, Theme.Secondary);
+        words.TextWrapping = TextWrapping.Wrap;
         var check = Theme.TextButton("Check for updates", () => _ = Updates.CheckNowAsync());
-        var open = Theme.TextButton("Download", Updates.OpenPage);
+        var install = Theme.TextButton("Update", () =>
+        {
+            if (Updates.CanInstall && Updates.InstallProblem is null) { _ = owner.UpdateNowAsync(); } else { Updates.OpenPage(); }
+        });
         DockPanel.SetDock(check, Dock.Right);
-        DockPanel.SetDock(open, Dock.Right);
+        DockPanel.SetDock(install, Dock.Right);
         row.Children.Add(check);
-        row.Children.Add(open);
+        row.Children.Add(install);
         row.Children.Add(words);
         void Show()
         {
-            words.Text = Updates.Checking ? "Checking..." : Updates.Last?.Message ?? $"Version {Updates.Current}";
-            check.IsEnabled = !Updates.Checking;
-            open.Visibility = !Updates.Checking && Updates.Last?.Page is not null ? Visibility.Visible : Visibility.Collapsed;
+            words.Text = Updates.Installing ? "Downloading and installing..." : Updates.Checking ? "Checking..."
+                : Updates.InstallProblem ?? Updates.Last?.Message ?? $"Version {Updates.Current}";
+            check.IsEnabled = !Updates.Checking && !Updates.Installing;
+            install.Content = Updates.CanInstall && Updates.InstallProblem is null ? "Update" : "Download";
+            install.IsEnabled = !Updates.Installing;
+            install.Visibility = !Updates.Checking && Updates.Last?.Page is not null ? Visibility.Visible : Visibility.Collapsed;
         }
         Updates.Changed += Show;
         row.Unloaded += (_, _) => Updates.Changed -= Show;

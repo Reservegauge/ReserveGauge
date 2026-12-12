@@ -66,7 +66,7 @@ internal static class Recommendations
                 switch (week.Forecast.Status)
                 {
                     case PaceStatus.Limited:
-                        items.Add(new(PaceStatus.Limited, name, $"{name} {period} limit reached. Resets {DashboardWindow.Clock(week.Latest.ResetAt)}.", null));
+                        items.Add(new(PaceStatus.Limited, name, $"{name} {period} limit reached. {DashboardWindow.Resets(week.Latest.ResetAt)}.", null));
                         break;
                     case PaceStatus.Safe when left is not null:
                         items.Add(new(PaceStatus.Safe, name, $"{name} is on track: about {left} of your {period} left at reset (est.).", null));
@@ -88,7 +88,7 @@ internal static class Recommendations
                     PaceStatus.Watch => $"{name} is near its 5h cap. Lower effort for routine edits.",
                     PaceStatus.Risky => $"{name} 5h is risky. Lower effort or switch provider for routine edits.",
                     PaceStatus.LimitLikely => $"{name} may hit the 5h limit in ~{Forecast.Span(TimeSpan.FromHours(five.Forecast.HoursToLimit ?? 0))}. Save it for complex work.",
-                    PaceStatus.Limited => $"{name} hit the 5h limit. Resets {DashboardWindow.Clock(five.Latest.ResetAt)}.",
+                    PaceStatus.Limited => $"{name} hit the 5h limit. {DashboardWindow.Resets(five.Latest.ResetAt)}.",
                     _ => null,
                 };
                 if (message is not null) { items.Add(new(five.Forecast.Status, name, message, null)); }

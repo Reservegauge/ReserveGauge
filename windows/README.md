@@ -44,20 +44,25 @@ with transparency effects switched off, show it solid.
 
 Each provider is read with the sign-in already on your PC. The Claude and Grok
 tokens are sent only to that provider's own usage endpoint. Codex and Antigravity
-are read through their own CLIs. Claude's sign-in lapses every few hours; when it
+quota is read through their own CLIs. Saved Codex resets are read from OpenAI's
+own endpoint with the Codex sign-in, at most every five minutes. Claude's sign-in lapses every few hours; when it
 does, ReserveGauge asks Claude Code for its usage report in the background.
 Renewal requires a successful zero-turn report and a current sign-in. Grok's
 sign-in lapses too; ReserveGauge then asks the Grok CLI to list its models, which
 renews it without a model request. Grok plans with weekly credits show a weekly
 window.
 **Settings → Check for updates** asks GitHub for the list of releases, only when you
-press it, and opens the download page if there is a newer preview. It installs nothing.
+press it. If there is a newer preview, **Update** downloads its ZIP from the release,
+checks it against the SHA-256 digest GitHub publishes, replaces the app in its folder
+and restarts it. If the download or the check fails, nothing is replaced, and the
+release page opens instead.
 
 ReserveGauge does not store or log credentials,
 and has no analytics. Readings and settings stay in `%LOCALAPPDATA%\ReserveGauge`.
 
 ## Dashboard
 
+- Each window shows when it resets in local time, such as "21:00 tomorrow", with the time left in brackets. Codex and Claude cards add a "Resets banked" line when the account has saved resets, with each one's expiry.
 - The forecast chart shows recorded usage and the projected path to reset. Smart uses local history, so estimates depend on the readings available on this PC. What-ifs compare how different usage rates would affect the selected window.
 - The Agents card and taskbar show activity for Codex, Claude Code and Gemini via Antigravity, including through T3 Code. Claude Code activity can also use optional hooks.
 - Trends and Daily usage use local Codex and Claude Code transcripts. Daily usage can show estimated spend. Extra usage appears when the provider reports it for the account.

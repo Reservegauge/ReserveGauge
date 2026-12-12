@@ -135,6 +135,7 @@ public sealed class DashboardWindow : Window
                 try { return ([], await ProbeProgram.RunAsync(["--output", snapshotsPath]) == 0 ? "" : "Codex did not return a usable quota snapshot."); }
                 catch (Exception) { return ([], "Codex refresh failed."); }
             });
+            await RefreshCodexBanked(force);
             await Read("claude", TimeSpan.FromMinutes(5), force, ProviderFetcher.FetchClaudeAsync);
             await Read("grok", TimeSpan.FromMinutes(30), force, ProviderFetcher.FetchGrokAsync);
             await Read("gemini", TimeSpan.FromMinutes(5), force, ProviderFetcher.FetchGeminiAsync);
@@ -155,6 +156,16 @@ public sealed class DashboardWindow : Window
         // Closed, only the strip and tray need the new readings: rebuilding the page would also rescan this PC's
         // usage logs every minute. Opening it rebuilds it.
         if (showingSettings || !IsVisible) { Publish(); } else { Render(); }
+    }
+
+    /// <summary>Codex saved resets change rarely, so they are read at most every 5 minutes.</summary>
+    private async Task RefreshCodexBanked(bool force)
+    {
+        if (!AppSettings.Current.For("codex").Enabled) { Banked.Codex.Clear(); return; }
+        var now = DateTimeOffset.UtcNow;
+        if (!force && lastRead.TryGetValue("codex-banked", out var last) && now - last < TimeSpan.FromMinutes(5)) { return; }
+        lastRead["codex-banked"] = now;
+        await Banked.RefreshCodexAsync();
     }
 
     private async Task Read(string provider, TimeSpan every, bool force, Func<Task<(List<Snapshot> Snapshots, string Status)>> fetch)
@@ -376,21 +387,34 @@ public sealed class DashboardWindow : Window
         return new Border { BorderBrush = Theme.Divider, BorderThickness = new Thickness(0, 1, 0, 0), Padding = new Thickness(16, 8, 14, 8), Child = row };
     }
 
-    /// <summary>As on the Mac, plain text beside Quit that turns blue when an update is out. It checks only when clicked.</summary>
-    private static System.Windows.Controls.Button UpdateButton()
+    /// <summary>Downloads and installs the newer version, then hands over to it. Falls back to the download page
+    /// for a development build or a release without a checked download.</summary>
+    internal async Task UpdateNowAsync()
+    {
+        if (await Updates.InstallNowAsync()) { RequestExit?.Invoke(this, EventArgs.Empty); }
+    }
+
+    /// <summary>As on the Mac, plain text beside Quit that turns blue when an update is out. It checks only when clicked,
+    /// and a second click installs the update.</summary>
+    private System.Windows.Controls.Button UpdateButton()
     {
         var button = Theme.PlainButton("Check for updates", () =>
         {
-            if (Updates.Last?.Newer is not null) { Updates.OpenPage(); } else { _ = Updates.CheckNowAsync(); }
+            if (Updates.Last?.Newer is null) { _ = Updates.CheckNowAsync(); }
+            else if (Updates.InstallProblem is not null || !Updates.CanInstall) { Updates.OpenPage(); }
+            else { _ = UpdateNowAsync(); }
         });
         void Show()
         {
             var newer = Updates.Last?.Newer;
-            button.Content = Updates.Checking ? "Checking..." : newer is not null ? $"Update to {newer}"
+            button.Content = Updates.Installing ? "Updating..." : Updates.Checking ? "Checking..."
+                : newer is not null ? Updates.InstallProblem is not null ? "Update failed" : $"Update to {newer}"
                 : Updates.Last is null ? "Check for updates" : Updates.Last.Value.Latest ? "Up to date" : "Could not check";
-            button.IsEnabled = !Updates.Checking;
-            button.Foreground = newer is not null ? Theme.Accent : Updates.Checking ? Theme.Tertiary : Theme.Secondary;
-            button.ToolTip = newer is not null ? "Opens the release page to download it" : Updates.Last is null ? null : "Check again";
+            button.IsEnabled = !Updates.Checking && !Updates.Installing;
+            button.Foreground = Updates.InstallProblem is not null && newer is not null ? Theme.Risky : newer is not null ? Theme.Accent : Updates.Checking ? Theme.Tertiary : Theme.Secondary;
+            button.ToolTip = newer is null ? Updates.Last is null ? null : "Check again"
+                : Updates.InstallProblem is { } problem ? $"{problem} Click to open the download page."
+                : Updates.CanInstall ? "Downloads and installs it, then restarts ReserveGauge" : "Opens the release page to download it";
         }
         Updates.Changed += Show;
         Show();
@@ -438,7 +462,22 @@ public sealed class DashboardWindow : Window
         foreach (var minutes in idle.Where(m => m < 1_440)) { AddIdleWindow(panel, minutes); }
         foreach (var window in windows) { AddWindow(panel, window, provider); }
         foreach (var minutes in idle.Where(m => m >= 1_440)) { AddIdleWindow(panel, minutes); }
+        AddBankedResets(panel, provider);
         return Theme.CardOf(panel);
+    }
+
+    /// <summary>The Mac's "Resets banked" line, for the account signed in now. Hidden when there are none and in demo mode.</summary>
+    private static void AddBankedResets(StackPanel panel, ProviderInfo provider)
+    {
+        if (AppSettings.Current.DemoMode || Banked.For(provider.Key)?.Line() is not { } text) { return; }
+        var line = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(2, 10, 0, 0), ToolTip = BankedResets.Explanation, Background = Media.Brushes.Transparent };
+        line.Children.Add(Spaced(Theme.Glyph("", 10, Theme.Tertiary), 1, 0));
+        var words = Theme.Label(text, 10.5, Theme.Secondary);
+        words.Margin = new Thickness(5, 0, 0, 0);
+        words.TextWrapping = TextWrapping.Wrap;
+        line.Children.Add(words);
+        System.Windows.Automation.AutomationProperties.SetName(line, $"{text}. {BankedResets.Explanation}");
+        panel.Children.Add(line);
     }
 
     /// <summary>Antigravity's model groups, each under its own name, with its own status when there are several.</summary>
@@ -519,12 +558,10 @@ public sealed class DashboardWindow : Window
     }
 
     /// <summary>The Mac's clockWithDay: a time today, a weekday within the week, a date beyond.</summary>
-    internal static string Clock(DateTimeOffset at)
-    {
-        var local = at.ToLocalTime();
-        var format = local.Date == DateTime.Today ? "HH:mm" : (local - DateTimeOffset.Now).TotalDays < 7 ? "ddd HH:mm" : "ddd d MMM HH:mm";
-        return local.ToString(format, System.Globalization.CultureInfo.InvariantCulture);
-    }
+    internal static string Clock(DateTimeOffset at) => ResetTimes.Clock(at, DateTimeOffset.Now);
+
+    /// <summary>"Resets 21:00 tomorrow", for a window's reset in a sentence.</summary>
+    internal static string Resets(DateTimeOffset reset) => $"Resets {ResetTimes.When(reset, DateTimeOffset.Now)}";
 
     /// <summary>One capsule, as the Mac draws it: solid and glowing up to the level that survives to reset,
     /// frosted for the slice the forecast says will change, with a bright tick at the forecast level.</summary>
@@ -592,11 +629,9 @@ public sealed class DashboardWindow : Window
 
     private static string ResetPhrase(DateTimeOffset reset)
     {
-        var local = reset.ToLocalTime();
         var left = reset - DateTimeOffset.UtcNow;
         if (left <= TimeSpan.Zero) { return "reset due"; }
-        var when = local.Date == DateTime.Today ? $"{local:HH:mm} today" : left.TotalDays < 7 ? $"{local:ddd HH:mm}" : $"{local:d MMM}";
-        return $"{when} ({Span(left)})";
+        return $"{ResetTimes.When(reset, DateTimeOffset.Now)} ({Span(left)})";
     }
 
     internal static string Span(TimeSpan left) => Forecast.Span(left);

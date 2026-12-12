@@ -183,7 +183,7 @@ internal static class ForecastCard
 
         var facts = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 0) };
         if (forecast.ProjectedUsed is not null) { facts.Children.Add(Theme.Number($"{settings.Meter(latest.UsedPercent):0}% {settings.Noun} now  ·  ", 10.5, Theme.Secondary)); }
-        var resets = Theme.Number(latest.ResetAt <= now ? "Reset due" : $"Resets {DashboardWindow.Clock(latest.ResetAt)}", 10.5, Theme.Secondary);
+        var resets = Theme.Number(latest.ResetAt <= now ? "Reset due" : DashboardWindow.Resets(latest.ResetAt), 10.5, Theme.Secondary);
         resets.ToolTip = $"in {Forecast.Span(latest.ResetAt - now)}";
         facts.Children.Add(resets);
         panel.Children.Add(facts);

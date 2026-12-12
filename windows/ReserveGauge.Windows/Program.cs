@@ -21,7 +21,14 @@ public static class Program
         // A second launch opens the running copy's dashboard instead of drawing a second strip.
         using var openRequest = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\ReserveGauge.Windows.Open");
         using var onlyCopy = new Mutex(true, @"Local\ReserveGauge.Windows", out var first);
+        // Started by an update: the copy it replaced is still exiting, so wait for it rather than opening its dashboard.
+        if (!first && Environment.GetCommandLineArgs().Contains(Updates.AfterUpdate, StringComparer.OrdinalIgnoreCase))
+        {
+            try { first = onlyCopy.WaitOne(TimeSpan.FromSeconds(30)); }
+            catch (AbandonedMutexException) { first = true; }
+        }
         if (!first) { openRequest.Set(); return; }
+        if (Environment.ProcessPath is { } running) { Updates.CleanUp(System.IO.Path.GetDirectoryName(running)!); }
         // After a crash (say the graphics driver resets), Windows starts it again, once it had run a minute.
         _ = RegisterApplicationRestart(null, RestartNotOnPatch | RestartNotOnReboot);
         if (Environment.ProcessPath is { } app) { StartMenu.Ensure(app); }
