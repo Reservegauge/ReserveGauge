@@ -6,7 +6,13 @@ enum Shell {
     static var reads = 0
     static func run(_ path: String, _ args: [String], timeout: TimeInterval) -> Result? {
         precondition(path == "/usr/bin/security")
-        precondition(args == ["find-generic-password", "-s", "Claude Code-credentials", "-w"])
+        let sharedService = ["find-generic-password", "-s", "Claude Code-credentials"]
+        // Reproduce Keychain matching the MCP-only item when queried by service alone.
+        if args == sharedService + ["-w"] {
+            reads += 1
+            return Result(stdout: #"{"mcpOAuth":{}}"#, exitCode: 0)
+        }
+        precondition(args == sharedService + ["-a", NSUserName(), "-w"])
         precondition(timeout == 5)
         reads += 1
         return Result(stdout: credential, exitCode: 0)

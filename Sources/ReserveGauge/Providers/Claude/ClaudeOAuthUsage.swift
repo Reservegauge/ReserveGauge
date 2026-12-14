@@ -159,7 +159,10 @@ enum ClaudeOAuthUsage {
     /// Reuse the existing security CLI read route instead of requesting native
     /// app-specific access to Claude Code's item. Never log or persist its token.
     private static func readCredential() -> Credential? {
-        let result = Shell.run("/usr/bin/security", ["find-generic-password", "-s", "Claude Code-credentials", "-w"], timeout: 5)
+        // MCP-only entries can share the service name. Match the local user
+        // account Claude Code uses for its default subscription credential.
+        let query = ["find-generic-password", "-s", "Claude Code-credentials", "-a", NSUserName(), "-w"]
+        let result = Shell.run("/usr/bin/security", query, timeout: 5)
         guard let result, result.exitCode == 0,
               let data = result.stdout.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
