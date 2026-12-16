@@ -110,8 +110,26 @@ internal static class SettingsView
             changed(false); // Re-reads Claude Code's settings, so the box shows what really happened.
         }));
         general.Children.Add(Gap(Theme.Label(hookProblem
-            ?? "Keeps a Claude Code turn showing as working through long, quiet steps, and stops it when the turn ends. Adds small hooks to Claude Code's settings; turning this off removes them.",
+            ?? "Shows active Claude Code turns and subagents during long, quiet steps.",
             11, hookProblem is null ? Theme.Tertiary : Theme.Watch), 5, 10));
+        if (ClaudeHooks.IsInstalled() && !ClaudeHooks.SubagentsInstalled())
+        {
+            general.Children.Add(Theme.TextButton("Update Claude Code activity hooks", () =>
+            {
+                hookProblem = ClaudeHooks.Install();
+                AgentActivity.Rescan();
+                changed(false);
+            }));
+        }
+        general.Children.Add(Theme.Check("Codex subagent hooks", "Codex subagent hooks", ClaudeHooks.CodexInstalled(), on =>
+        {
+            codexHookProblem = ClaudeHooks.SetCodex(on);
+            AgentActivity.Rescan();
+            changed(false);
+        }));
+        general.Children.Add(Gap(Theme.Label(codexHookProblem
+            ?? "After enabling, review the ReserveGauge hooks with /hooks in Codex.",
+            11, codexHookProblem is null ? Theme.Tertiary : Theme.Watch), 5, 10));
         general.Children.Add(Rule());
         general.Children.Add(UpdateRow(owner));
         into.Children.Add(Theme.CardOf(general));
@@ -227,7 +245,7 @@ internal static class SettingsView
     private static TextBlock Note(string text) => Gap(Theme.Label(text, 11, Theme.Tertiary), 3, 8);
 
     // Kept across rebuilds, which happen on every refresh while Settings is open.
-    private static string? hookProblem;
+    private static string? hookProblem, codexHookProblem;
     private static bool confirmingReset, resetFailed, exportFailed;
 
     private static DockPanel UpdateRow(DashboardWindow owner)

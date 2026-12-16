@@ -29,20 +29,40 @@ internal static class T3Runs
             or KeyNotFoundException or InvalidOperationException or FormatException or ArgumentException) { return []; }
     }
 
-    // A delegated subagent has a run of its own and a subagent row, so it is listed once, from its run. A subagent the
-    // provider runs itself has only the row, which counts while the run that started it is running.
-    private const string Query = """
-        select r.provider, json_extract(r.payload_json, '$.modelSelection.model'),
-            coalesce(json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent', 0)
-            or exists(select 1 from orchestration_v2_projection_subagents s where s.child_thread_id = r.thread_id)
-        from orchestration_v2_projection_runs r left join orchestration_v2_projection_threads t on t.thread_id = r.thread_id
-        where r.status = 'running'
+    private const string Runs = """
+        select provider, thread_id, max(json_extract(payload_json, '$.modelSelection.model')) as model
+        from orchestration_v2_projection_runs
+        where status in ('starting', 'running') and completed_at is null
+        group by provider, thread_id
+        """;
+
+    // Use the child thread as the identity when a delegated run also appears in the child projection.
+    // A native child has its own subagent ID even when it shares its parent's provider thread.
+    private static readonly string Query = $"""
+        with runs as ({Runs}), children as (
+            select provider, child_thread_id,
+                coalesce('thread:' || child_thread_id, 'native:' || subagent_id) as agent,
+                max(json_extract(payload_json, '$.model')) as model
+            from orchestration_v2_projection_subagents
+            where status = 'running' and completed_at is null
+            group by provider, child_thread_id, agent
+        )
+        select r.provider, r.model, 0
+        from runs r
+        where not exists (
+            select 1 from children c where c.provider = r.provider and c.child_thread_id = r.thread_id
+        )
         union all
-        select s.driver, json_extract(s.payload_json, '$.model'), 1
-        from orchestration_v2_projection_subagents s
-        where s.status = 'running'
-            and s.run_id in (select run_id from orchestration_v2_projection_runs where status = 'running')
-            and (s.child_thread_id is null or s.child_thread_id not in (select thread_id from orchestration_v2_projection_runs where status = 'running'))
+        select c.provider, coalesce(r.model, c.model), 1
+        from children c left join runs r on c.provider = r.provider and c.child_thread_id = r.thread_id
+        """;
+
+    private const string RunsOnly = "select provider, model, 0 from (" + Runs + ")";
+
+    private const string LegacyRuns = """
+        select provider, max(json_extract(payload_json, '$.modelSelection.model')), 0
+        from orchestration_v2_projection_runs where status in ('starting', 'running')
+        group by provider, thread_id
         """;
 
     /// <summary>Lists running agents in a T3 database. A missing, locked or differently shaped database lists none.</summary>
@@ -54,7 +74,13 @@ internal static class T3Runs
         {
             if (sqlite3_open_v2(database, out db, ReadOnly, 0) != Ok) { return agents; }
             _ = sqlite3_busy_timeout(db, 200);
-            if (sqlite3_prepare_v2(db, Query, -1, out statement, 0) != Ok) { return agents; }
+            if (!Prepare(Query) && !Prepare(RunsOnly) && !Prepare(LegacyRuns)) { return agents; }
+
+            bool Prepare(string query)
+            {
+                if (statement != 0) { _ = sqlite3_finalize(statement); }
+                return sqlite3_prepare_v2(db, query, -1, out statement, 0) == Ok;
+            }
             while (sqlite3_step(statement) == Row)
             {
                 var provider = Marshal.PtrToStringUTF8(sqlite3_column_text(statement, 0)) switch

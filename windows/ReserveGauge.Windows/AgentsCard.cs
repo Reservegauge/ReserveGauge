@@ -174,11 +174,26 @@ internal static class HookSessions
 
 /// <summary>Whether Claude Code, Codex and Gemini (Antigravity) agents are working, for as long as the app runs, so the taskbar strip can
 /// show it while the dashboard is closed. The dashboard's Agents card reads the same answers.
-/// Windows reports each transcript write, so nothing runs while agents are idle: a timer runs only to notice that
-/// working agents have gone quiet, and a full scan once a minute catches anything a notification missed.</summary>
+/// File notifications track transcript writes. A short poll reads child markers and T3 activity,
+/// and a full scan once a minute catches writes that notifications missed.</summary>
 internal static class AgentActivity
 {
-    internal sealed record Reading(AgentState State, int Count);
+    internal sealed record Reading(AgentState State, int Count, int Subagents = 0)
+    {
+        internal string WorkingText
+        {
+            get
+            {
+                var running = Count > 1 ? $"{Count} running" : "Running";
+                return Subagents switch
+                {
+                    0 => running,
+                    1 => $"{running} · 1 subagent",
+                    _ => $"{running} · {Subagents} subagents",
+                };
+            }
+        }
+    }
 
     /// <summary>One folder of transcripts. <paramref name="keep"/> is how long a write is remembered: a minute, or for
     /// Gemini as long as a quiet turn can still be running.</summary>
@@ -201,6 +216,8 @@ internal static class AgentActivity
     private static int pending;
     private static bool scanning;
     private static List<T3Agent> t3 = [];
+    private static int claudeChildren, codexChildren;
+    private static bool polling;
     private static List<T3Agent> shownT3 = [];
     private static readonly ConcurrentDictionary<string, HookRecord> hooks = new(StringComparer.OrdinalIgnoreCase);
     private static FileSystemWatcher? hookWatcher;
@@ -235,9 +252,10 @@ internal static class AgentActivity
         var backstop = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
         backstop.Tick += async (_, _) => await ScanAsync();
         backstop.Start();
-        var t3Poll = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
-        t3Poll.Tick += async (_, _) => { t3 = await Task.Run(T3Runs.Active); Evaluate(); };
+        var t3Poll = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        t3Poll.Tick += async (_, _) => await PollActivity();
         t3Poll.Start();
+        _ = PollActivity();
         _ = ScanAsync();
     }
 
@@ -277,7 +295,6 @@ internal static class AgentActivity
             var now = DateTime.UtcNow;
             var found = await Task.Run(() => sources.Select(source => AgentScan.Recent(source.Root, source.Pattern, now, source.Keep)).ToList());
             var records = await Task.Run(LoadHooks);
-            t3 = await Task.Run(T3Runs.Active);
             hooks.Clear();
             foreach (var (file, record) in records) { hooks[file] = record; }
             WatchHooks();
@@ -387,7 +404,43 @@ internal static class AgentActivity
     }
 
     /// <summary>Reads everything again now, as after the hooks are turned on.</summary>
-    internal static void Rescan() => _ = ScanAsync();
+    internal static void Rescan()
+    {
+        if (dispatcher is null) { return; }
+        _ = ScanAsync();
+        _ = PollActivity();
+    }
+
+    private static async Task PollActivity()
+    {
+        if (polling) { return; }
+        polling = true;
+        try
+        {
+            (t3, claudeChildren, codexChildren) = await Task.Run(() =>
+            {
+                var now = DateTime.UtcNow;
+                var claude = CountSubagentMarkers(ClaudeHooks.SubagentsFolder("claude"), now);
+                var codex = CountSubagentMarkers(ClaudeHooks.SubagentsFolder("codex"), now);
+                return (T3Runs.Active(), claude > 0 && ClaudeHooks.SubagentsInstalled() ? claude : 0,
+                    codex > 0 && ClaudeHooks.CodexInstalled() ? codex : 0);
+            });
+            Evaluate();
+        }
+        finally { polling = false; }
+    }
+
+    internal static int CountSubagentMarkers(string folder, DateTime now)
+    {
+        try
+        {
+            if (!Directory.Exists(folder)) { return 0; }
+            var cutoff = now.AddHours(-1);
+            return new DirectoryInfo(folder).EnumerateFiles("*.json")
+                .Count(file => file.LastWriteTimeUtc >= cutoff && file.LastWriteTimeUtc <= now);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return 0; }
+    }
 
     private static void Evaluate()
     {
@@ -409,10 +462,13 @@ internal static class AgentActivity
         }
         foreach (var (key, seen) in counts)
         {
-            // The same agent usually shows in both, so take the larger rather than the sum.
-            var count = Math.Max(seen, t3.Count(agent => agent.Provider == key));
+            var standalone = key switch { "claude" => claudeChildren, "codex" => codexChildren, _ => 0 };
+            var t3Agents = t3.Where(agent => agent.Provider == key).ToList();
+            // Both T3 and standalone hooks may report the same child.
+            var children = Math.Max(standalone, t3Agents.Count(agent => agent.Subagent));
+            var count = Math.Max(Math.Max(seen, t3Agents.Count), children);
             var before = current.GetValueOrDefault(key, Idle);
-            var after = new Reading(AgentScan.Next(before.State, count), count);
+            var after = new Reading(AgentScan.Next(before.State, count), count, children);
             working |= after.State == AgentState.Working;
             if (after == before) { continue; }
             current[key] = after;
@@ -459,7 +515,7 @@ internal sealed class AgentsCard : ContentControl
                 ? ("Quota only", Theme.Secondary, $"{provider.Name}: quota is read, agent activity is not")
                 : reading.State switch
                 {
-                    AgentState.Working => (reading.Count > 1 ? $"{reading.Count} running" : "Running", Theme.Text, $"{provider.Name}: {(reading.Count > 1 ? $"{reading.Count} agents" : "1 agent")} running now"),
+                    AgentState.Working => (reading.WorkingText, Theme.Text, $"{provider.Name}: {reading.WorkingText}"),
                     AgentState.Finished => ("Finished", Theme.Safe, $"{provider.Name}: last run finished"),
                     _ => ("Idle", Theme.Tertiary, $"{provider.Name}: idle, nothing running"),
                 };

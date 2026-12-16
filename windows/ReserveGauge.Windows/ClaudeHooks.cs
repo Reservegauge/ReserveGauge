@@ -5,18 +5,22 @@ using System.Text.Json.Nodes;
 
 namespace ReserveGauge.Windows;
 
-/// <summary>Adds and removes the Claude Code hooks that tell ReserveGauge when a turn starts and stops, as the Mac's
-/// ClaudeActivityHookInstaller does. Without them an agent counts as working only while its transcript is being
-/// written, so a long quiet tool call reads as finished.
-///
-/// It only ever touches the <c>hooks</c> key of ~/.claude/settings.json, keeps every other hook, recognises its own
-/// entries by the script they run, backs the file up once before its first change, and refuses a file it cannot
-/// read as a JSON object rather than overwrite it.</summary>
+/// <summary>Installs local activity hooks for Claude Code turns and standalone Claude Code and Codex subagents.
+/// Only ReserveGauge commands are removed. Existing provider settings are backed up before the first edit.</summary>
 internal static class ClaudeHooks
 {
     internal const string ScriptName = "reservegauge-activity.ps1";
 
-    private static readonly string[] Events = ["UserPromptSubmit", "Notification", "Stop", "SessionEnd"];
+    private static readonly string[] TurnEvents = ["UserPromptSubmit", "Notification", "Stop", "SessionEnd"];
+    private static readonly string[] ClaudeEvents = [.. TurnEvents, "SubagentStart", "SubagentStop"];
+    private static readonly string[] CodexEvents = ["SubagentStart", "SubagentStop", "SessionEnd"];
+
+    internal static string CodexSettingsPath => Path.Combine(
+        Environment.GetEnvironmentVariable("CODEX_HOME") is { Length: > 0 } home
+            ? home : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex"), "hooks.json");
+
+    internal static string SubagentsFolder(string provider) =>
+        Path.Combine(Path.GetDirectoryName(RecordsFolder)!, "subagents", provider);
 
     internal static string SettingsPath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude", "settings.json");
 
@@ -29,31 +33,66 @@ internal static class ClaudeHooks
     internal static string Command(string script) => $"powershell -NoProfile -ExecutionPolicy Bypass -File \"{script.Replace('\\', '/')}\"";
 
     internal static bool IsInstalled(string? settingsPath = null) =>
-        Read(settingsPath ?? SettingsPath) is { } settings && settings["hooks"] is JsonObject hooks
-        && Events.All(name => hooks[name] is JsonArray groups && groups.Any(group => group?["hooks"] is JsonArray entries && entries.Any(IsOurs)));
+        Installed(settingsPath ?? SettingsPath, TurnEvents, IsOurs);
 
-    /// <summary>Writes the hook script and registers it. Returns null on success, or why it could not.</summary>
+    internal static bool SubagentsInstalled(string? settingsPath = null) =>
+        Installed(settingsPath ?? SettingsPath, ClaudeEvents, IsOurs);
+
+    internal static bool CodexInstalled(string? settingsPath = null) =>
+        Installed(settingsPath ?? CodexSettingsPath, CodexEvents, IsCodex);
+
+    private static bool Installed(string path, string[] events, Func<JsonNode?, bool> owns) =>
+        Read(path) is { } settings && settings["hooks"] is JsonObject hooks
+        && events.All(name => hooks[name] is JsonArray groups
+            && groups.Any(group => group is JsonObject obj && obj["hooks"] is JsonArray entries && entries.Any(owns)));
+
     internal static string? Install(string? settingsPath = null, string? scriptPath = null)
     {
         var script = scriptPath ?? ScriptPath;
-        try
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(script)!);
-            using (var source = typeof(ClaudeHooks).Assembly.GetManifestResourceStream(ScriptName) ?? throw new IOException("The hook script is missing from the app."))
-            using (var target = File.Create(script)) { source.CopyTo(target); }
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return "Could not write the hook script."; }
-        return Edit(settingsPath ?? SettingsPath, Command(script));
+        return DeployScript(script) ?? Edit(settingsPath ?? SettingsPath, ClaudeEvents, IsOurs, Command(script));
     }
 
-    /// <summary>Removes only ReserveGauge's entries. Returns null on success, or why it could not.</summary>
-    internal static string? Uninstall(string? settingsPath = null) => Edit(settingsPath ?? SettingsPath, null);
+    internal static string? Uninstall(string? settingsPath = null) => Edit(settingsPath ?? SettingsPath, ClaudeEvents, IsOurs, null);
 
-    /// <summary>Ours is a command running this script, from wherever it was installed.</summary>
-    private static bool IsOurs(JsonNode? entry) =>
-        entry?["type"]?.GetValueKind() == JsonValueKind.String && (string?)entry["type"] == "command"
-        && entry["command"]?.GetValueKind() == JsonValueKind.String
-        && ((string?)entry["command"])!.Contains("/ReserveGauge/hooks/" + ScriptName, StringComparison.OrdinalIgnoreCase);
+    internal static string? SetCodex(bool enabled, string? settingsPath = null, string? scriptPath = null)
+    {
+        var script = scriptPath ?? ScriptPath;
+        var path = settingsPath ?? CodexSettingsPath;
+        return enabled
+            ? DeployScript(script) ?? Edit(path, CodexEvents, IsCodex, Command(script) + " -Provider codex")
+            : Edit(path, CodexEvents, IsCodex, null);
+    }
+
+    private static string? DeployScript(string path)
+    {
+        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            using (var source = typeof(ClaudeHooks).Assembly.GetManifestResourceStream(ScriptName) ?? throw new IOException("The hook script is missing from the app."))
+            using (var target = File.Create(temporary)) { source.CopyTo(target); }
+            File.Move(temporary, path, overwrite: true);
+            return null;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return "Could not write the ReserveGauge hook script."; }
+        finally { try { File.Delete(temporary); } catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { } }
+    }
+
+    private static bool IsOurs(JsonNode? entry) => RunsReserveGaugeScript(entry, "");
+    private static bool IsCodex(JsonNode? entry) => RunsReserveGaugeScript(entry, " -Provider codex");
+
+    private static bool RunsReserveGaugeScript(JsonNode? entry, string arguments)
+    {
+        if (entry is not JsonObject hook || hook["type"]?.GetValueKind() != JsonValueKind.String
+            || (string?)hook["type"] != "command" || hook["command"]?.GetValueKind() != JsonValueKind.String) { return false; }
+        var command = ((string)hook["command"]!).Replace('\\', '/');
+        var prefix = Command("");
+        prefix = prefix[..^1];
+        var suffix = "/ReserveGauge/hooks/" + ScriptName + "\"" + arguments;
+        return command.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            && command.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)
+            && !command[prefix.Length..(command.Length - arguments.Length - 1)].Contains('"');
+    }
 
     private static JsonObject? Read(string path)
     {
@@ -61,7 +100,7 @@ internal static class ClaudeHooks
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException) { return null; }
     }
 
-    private static string? Edit(string path, string? command)
+    private static string? Edit(string path, string[] events, Func<JsonNode?, bool> owns, string? command)
     {
         string? original;
         JsonObject settings;
@@ -70,39 +109,43 @@ internal static class ClaudeHooks
             original = File.Exists(path) ? File.ReadAllText(path) : null;
             if (original is null) { if (command is null) { return null; } settings = []; }
             else if (JsonNode.Parse(original) is JsonObject parsed) { settings = parsed; }
-            else { return "Claude Code's settings.json is not a JSON object, so it was left alone."; }
+            else { return "The provider hook file is not a JSON object, so it was left alone."; }
         }
-        catch (JsonException) { return "Claude Code's settings.json could not be read, so it was left alone."; }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return "Claude Code's settings.json could not be opened."; }
+        catch (JsonException) { return "The provider hook file could not be read, so it was left alone."; }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return "The provider hook file could not be opened."; }
 
-        if (settings["hooks"] is not (null or JsonObject)) { return "Claude Code's hooks setting has an unexpected shape, so it was left alone."; }
+        if (settings["hooks"] is not (null or JsonObject)) { return "The provider hooks setting has an unexpected shape, so it was left alone."; }
         var hooks = settings["hooks"] as JsonObject ?? [];
-        foreach (var name in Events)
+        var changed = false;
+        foreach (var name in events)
         {
-            if (hooks[name] is not (null or JsonArray)) { return $"Claude Code's {name} hooks have an unexpected shape, so they were left alone."; }
+            if (hooks[name] is not (null or JsonArray)) { return $"The provider’s {name} hooks have an unexpected shape, so they were left alone."; }
             var groups = hooks[name] as JsonArray ?? [];
             // Drop our entries (an older script path included), and any group they leave empty.
             foreach (var group in groups.ToList())
             {
-                if (group?["hooks"] is not JsonArray entries) { continue; }
-                var mine = entries.Where(IsOurs).ToList();
+                if (group is not JsonObject obj || obj["hooks"] is not JsonArray entries) { continue; }
+                var mine = entries.Where(owns).ToList();
+                changed |= mine.Count > 0;
                 foreach (var entry in mine) { entries.Remove(entry); }
                 if (mine.Count > 0 && entries.Count == 0) { groups.Remove(group); }
             }
             if (command is not null)
             {
+                changed = true;
                 groups.Add(new JsonObject { ["hooks"] = new JsonArray(new JsonObject { ["type"] = "command", ["command"] = command, ["timeout"] = 10 }) });
             }
             if (groups.Count == 0) { hooks.Remove(name); } else if (hooks[name] is null) { hooks[name] = groups; }
         }
+        if (!changed) { return null; }
         if (hooks.Count == 0) { settings.Remove("hooks"); } else if (settings["hooks"] is null) { settings["hooks"] = hooks; }
 
         var text = settings.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
         if (text == original) { return null; }
         try
         {
-            // Claude Code may have saved the file since it was read: never write over that.
-            if ((File.Exists(path) ? File.ReadAllText(path) : null) != original) { return "Claude Code's settings changed while being updated. Try again."; }
+            // The provider may have saved the file since it was read: never write over that.
+            if ((File.Exists(path) ? File.ReadAllText(path) : null) != original) { return "The provider settings changed while being updated. Try again."; }
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             var backup = path + ".reservegauge-activity-backup";
             if (original is not null && !File.Exists(backup)) { File.Copy(path, backup); }
@@ -111,6 +154,6 @@ internal static class ClaudeHooks
             File.Move(temporary, path, overwrite: true);
             return null;
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return "Claude Code's settings.json could not be saved."; }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return "The provider hook file could not be saved."; }
     }
 }

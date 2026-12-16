@@ -417,27 +417,38 @@ var t3Database = Path.Combine(Path.GetTempPath(), "rg-t3-" + Guid.NewGuid().ToSt
 [System.Runtime.InteropServices.DllImport("winsqlite3.dll")] static extern int sqlite3_close(nint db);
 _ = sqlite3_open(t3Database, out var t3Handle);
 _ = sqlite3_exec(t3Handle, """
-    create table orchestration_v2_projection_runs(run_id text, thread_id text, provider text, status text, payload_json text);
-    create table orchestration_v2_projection_threads(thread_id text, payload_json text);
-    create table orchestration_v2_projection_subagents(run_id text, child_thread_id text, driver text, status text, payload_json text);
+    create table orchestration_v2_projection_runs(run_id text, thread_id text, provider text, status text, completed_at text, payload_json text);
+    create table orchestration_v2_projection_subagents(subagent_id text, child_thread_id text, provider text, status text, completed_at text, payload_json text);
     insert into orchestration_v2_projection_runs values
-        ('r1','main','antigravity','running','{"modelSelection":{"model":"big"}}'),
-        ('r2','child','codex','running','{"modelSelection":{"model":"delegated"}}'),
-        ('r3','later','antigravity','queued','{}'),
-        ('r4','old','claudeAgent','completed','{}');
-    insert into orchestration_v2_projection_threads values ('main','{}'), ('child','{"lineage":{"relationshipToParent":"subagent"}}');
+        ('r1','main','antigravity','starting',null,'{"modelSelection":{"model":"big"}}'),
+        ('r2','child','codex','running',null,'{"modelSelection":{"model":"delegated"}}'),
+        ('r2-duplicate','child','codex','running',null,'{"modelSelection":{"model":"delegated"}}'),
+        ('r3','later','antigravity','queued',null,'{}'),
+        ('r4','old','claudeAgent','running','finished','{}');
     insert into orchestration_v2_projection_subagents values
-        ('r1','child','codex','running','{"model":"delegated"}'),
-        ('r1',null,'claudeAgent','running','{"model":"native"}'),
-        ('r1',null,'antigravity','idle','{"model":"stale"}'),
-        ('r4',null,'claudeAgent','running','{"model":"orphan"}');
+        ('s1','child','codex','running',null,'{"model":"delegated"}'),
+        ('s1-duplicate','child','codex','running',null,'{"model":"delegated"}'),
+        ('s2',null,'claudeAgent','running',null,'{"model":"native"}'),
+        ('s3',null,'antigravity','idle',null,'{"model":"stale"}'),
+        ('s4',null,'claudeAgent','running','finished','{"model":"stale"}');
     """, 0, 0, 0);
-_ = sqlite3_close(t3Handle);
 var t3Agents = T3Runs.Read(t3Database);
-Check("T3 agents and subagents are listed once each with their model, leaving out queued, idle and orphaned ones",
+Check("T3 deduplicates child runs and reports active native subagents with their model",
     t3Agents.SequenceEqual([new T3Agent("gemini", "big", false), new T3Agent("codex", "delegated", true), new T3Agent("claude", "native", true)]));
+_ = sqlite3_exec(t3Handle, "update orchestration_v2_projection_subagents set status = 'completed', completed_at = 'finished'; update orchestration_v2_projection_runs set status = 'completed' where thread_id = 'child';", 0, 0, 0);
+Check("finished children vanish while a T3 parent is still working",
+    T3Runs.Read(t3Database).SequenceEqual([new T3Agent("gemini", "big", false)]));
+_ = sqlite3_exec(t3Handle, "drop table orchestration_v2_projection_subagents;", 0, 0, 0);
+_ = sqlite3_close(t3Handle);
+Check("older T3 databases still show running parents",
+    T3Runs.Read(t3Database).SequenceEqual([new T3Agent("gemini", "big", false)]));
 Check("a missing T3 database counts no agents", T3Runs.Read(t3Database + ".missing").Count == 0);
 File.Delete(t3Database);
+
+Check("active subagent counts are included in the provider summary",
+    new AgentActivity.Reading(AgentState.Working, 3, 2).WorkingText == "3 running · 2 subagents"
+    && new AgentActivity.Reading(AgentState.Working, 1, 1).WorkingText == "Running · 1 subagent"
+    && new AgentActivity.Reading(AgentState.Working, 3).WorkingText == "3 running");
 
 // Usage history: synthetic transcripts in a temporary home, read in UTC so day boundaries are fixed.
 var usageRoot = Path.Combine(Path.GetTempPath(), "rg-usage-" + Guid.NewGuid().ToString("N"));
@@ -560,7 +571,7 @@ try
     var installed = ClaudeHooks.Install(claudeSettings, hookScript);
     var afterInstall = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(claudeSettings))!;
     Check("installing the hooks keeps the user's own hook, status line and other settings",
-        installed is null && ClaudeHooks.IsInstalled(claudeSettings)
+        installed is null && ClaudeHooks.IsInstalled(claudeSettings) && ClaudeHooks.SubagentsInstalled(claudeSettings)
         && (string?)afterInstall["hooks"]!["UserPromptSubmit"]![0]!["hooks"]![0]!["command"] == "python -S reminder.py"
         && (string?)afterInstall["statusLine"]!["command"] == "powershell -File bridge.ps1" && (string?)afterInstall["theme"] == "dark");
     var once = File.ReadAllText(claudeSettings);
@@ -576,6 +587,28 @@ try
     Check("an unexpected hooks shape is refused and left alone", ClaudeHooks.Install(claudeSettings, hookScript) is not null && File.ReadAllText(claudeSettings) == "{ \"hooks\": [ ] }");
     File.WriteAllText(claudeSettings, "{ // a comment\n \"theme\": \"dark\" }");
     Check("a settings file that cannot be parsed is left alone", ClaudeHooks.Install(claudeSettings, hookScript) is not null && File.ReadAllText(claudeSettings).Contains("// a comment", StringComparison.Ordinal));
+
+    var codexSettings = Path.Combine(hookHome, "hooks.json");
+    const string codexForeign = """{"hooks":{"SubagentStart":[{"hooks":[{"type":"command","command":"echo foreign"}]}]}}""";
+    File.WriteAllText(codexSettings, codexForeign);
+    Check("Codex has its own hook configuration",
+        ClaudeHooks.SetCodex(true, codexSettings, hookScript) is null && ClaudeHooks.CodexInstalled(codexSettings));
+    Check("removing Codex hooks preserves existing subagent hooks",
+        ClaudeHooks.SetCodex(false, codexSettings) is null && !ClaudeHooks.CodexInstalled(codexSettings)
+        && System.Text.Json.Nodes.JsonNode.DeepEquals(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(codexSettings)),
+            System.Text.Json.Nodes.JsonNode.Parse(codexForeign)));
+
+    var children = Path.Combine(hookHome, "subagents");
+    Directory.CreateDirectory(children);
+    File.WriteAllText(Path.Combine(children, "session.agent.json"), "{}");
+    var staleMarker = Path.Combine(children, "session.stale.json");
+    File.WriteAllText(staleMarker, "{}");
+    File.SetLastWriteTimeUtc(staleMarker, DateTime.UtcNow.AddHours(-2));
+    Check("stale standalone subagent markers do not keep a child running",
+        AgentActivity.CountSubagentMarkers(children, DateTime.UtcNow) == 1);
+    File.Delete(Path.Combine(children, "session.agent.json"));
+    Check("removing a standalone marker clears the child count",
+        AgentActivity.CountSubagentMarkers(children, DateTime.UtcNow) == 0);
 
     // The shipped script, run as Claude Code runs it: it keeps the state and transcript, never the prompt.
     if (OperatingSystem.IsWindows())
