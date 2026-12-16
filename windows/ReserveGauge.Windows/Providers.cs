@@ -19,6 +19,9 @@ internal static class ProviderFetcher
     internal static ExtraUsage? ClaudeOverage { get; private set; }
     private static readonly string Home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
+    /// <summary>While in the future, Claude must not be polled (even by manual refresh).</summary>
+    internal static DateTimeOffset ClaudeBackoffUntil { get; private set; } = DateTimeOffset.MinValue;
+
     internal static async Task<(List<Snapshot> Snapshots, string Status)> FetchClaudeAsync()
     {
         // Saved resets are cleared on every failure, so a stale or other account's grants never stay on screen.
@@ -33,7 +36,15 @@ internal static class ProviderFetcher
         try
         {
             using var response = await Http.SendAsync(request);
+            if (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+            {
+                // Honour Retry-After (capped), else back off 15 minutes like the macOS app.
+                var wait = response.Headers.RetryAfter?.Delta ?? TimeSpan.FromMinutes(15);
+                ClaudeBackoffUntil = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(Math.Clamp(wait.TotalSeconds, 300, 3600));
+                return ([], "Claude is rate-limiting usage checks. Showing the last reading; retrying automatically.");
+            }
             if (!response.IsSuccessStatusCode) { return ([], $"Claude usage returned HTTP {(int)response.StatusCode}."); }
+            ClaudeBackoffUntil = DateTimeOffset.MinValue;
             using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
             var snapshots = ParseClaudeUsage(document.RootElement, DateTimeOffset.UtcNow);
             ClaudeOverage = ExtraUsage.Parse(document.RootElement);

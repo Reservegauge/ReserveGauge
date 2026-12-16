@@ -172,6 +172,9 @@ public sealed class DashboardWindow : Window
     {
         if (!AppSettings.Current.For(provider).Enabled) { return; }
         var now = DateTimeOffset.UtcNow;
+        // Claude's usage endpoint rate-limits: never poll during a 429 back-off, and space forced reads at least a minute apart.
+        if (provider == "claude" && now < ProviderFetcher.ClaudeBackoffUntil) { return; }
+        if (provider == "claude" && force) { every = TimeSpan.FromMinutes(1); force = false; }
         if (!force && lastRead.TryGetValue(provider, out var last) && now - last < every) { return; }
         lastRead[provider] = now;
         var generation = historyGeneration;

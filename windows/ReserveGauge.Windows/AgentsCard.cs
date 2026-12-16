@@ -200,6 +200,8 @@ internal static class AgentActivity
     private static System.Windows.Threading.DispatcherTimer? quiet;
     private static int pending;
     private static bool scanning;
+    private static List<T3Agent> t3 = [];
+    private static List<T3Agent> shownT3 = [];
     private static readonly ConcurrentDictionary<string, HookRecord> hooks = new(StringComparer.OrdinalIgnoreCase);
     private static FileSystemWatcher? hookWatcher;
     private static readonly Dictionary<(string, DateTime), bool> interruptions = [];
@@ -213,6 +215,10 @@ internal static class AgentActivity
     /// <summary>In demo mode, the demo's agents, so the strip and the Agents card both show them.</summary>
     internal static Reading For(string provider) => AppSettings.Current.DemoMode ? Demo.Agent(provider)
         : current.TryGetValue(provider, out var reading) ? reading : Idle;
+
+    /// <summary>The provider's agents that T3 Code has running, with their models.</summary>
+    internal static IEnumerable<T3Agent> Details(string provider) =>
+        AppSettings.Current.DemoMode ? [] : t3.Where(agent => agent.Provider == provider);
 
     /// <summary>Begins watching on the calling (UI) thread. Called once at startup.</summary>
     internal static void Start()
@@ -229,6 +235,9 @@ internal static class AgentActivity
         var backstop = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
         backstop.Tick += async (_, _) => await ScanAsync();
         backstop.Start();
+        var t3Poll = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
+        t3Poll.Tick += async (_, _) => { t3 = await Task.Run(T3Runs.Active); Evaluate(); };
+        t3Poll.Start();
         _ = ScanAsync();
     }
 
@@ -268,6 +277,7 @@ internal static class AgentActivity
             var now = DateTime.UtcNow;
             var found = await Task.Run(() => sources.Select(source => AgentScan.Recent(source.Root, source.Pattern, now, source.Keep)).ToList());
             var records = await Task.Run(LoadHooks);
+            t3 = await Task.Run(T3Runs.Active);
             hooks.Clear();
             foreach (var (file, record) in records) { hooks[file] = record; }
             WatchHooks();
@@ -383,7 +393,9 @@ internal static class AgentActivity
     {
         Volatile.Write(ref pending, 0);
         var now = DateTime.UtcNow;
-        var changed = false;
+        // A change of model or subagent redraws even when the count stays the same.
+        var changed = !t3.SequenceEqual(shownT3);
+        shownT3 = t3;
         var working = false;
         var counts = new Dictionary<string, int>();
         foreach (var source in sources)
@@ -395,8 +407,10 @@ internal static class AgentActivity
             var count = source.Key switch { "claude" => ClaudeCount(source, now), "gemini" => GeminiCount(source, now), _ => source.Writes.Count };
             counts[source.Key] = counts.GetValueOrDefault(source.Key) + count;
         }
-        foreach (var (key, count) in counts)
+        foreach (var (key, seen) in counts)
         {
+            // The same agent usually shows in both, so take the larger rather than the sum.
+            var count = Math.Max(seen, t3.Count(agent => agent.Provider == key));
             var before = current.GetValueOrDefault(key, Idle);
             var after = new Reading(AgentScan.Next(before.State, count), count);
             working |= after.State == AgentState.Working;
@@ -457,6 +471,16 @@ internal sealed class AgentsCard : ContentControl
             row.ToolTip = tip;
             row.Background = Media.Brushes.Transparent;
             panel.Children.Add(row);
+            foreach (var group in AgentActivity.Details(provider.Key).GroupBy(agent => agent))
+            {
+                var line = new DockPanel { Margin = new Thickness(25, 3, 0, 0) };
+                var role = (group.Key.Subagent ? "Subagent" : "Agent") + (group.Count() > 1 ? $" ×{group.Count()}" : "");
+                var kind = Theme.Label(role, 10.5, Theme.Tertiary);
+                DockPanel.SetDock(kind, Dock.Right);
+                line.Children.Add(kind);
+                line.Children.Add(Theme.Label(group.Key.Model.Length > 0 ? group.Key.Model : "Model not reported", 10.5, Theme.Secondary));
+                panel.Children.Add(line);
+            }
         }
         Content = Theme.CardOf(panel);
     }

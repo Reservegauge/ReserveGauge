@@ -410,6 +410,35 @@ Check("a quiet Gemini conversation is found by its nested transcript only",
 Check("Gemini activity is watched, not quota only", AgentActivity.Watches("gemini"));
 Directory.Delete(geminiRoot, recursive: true);
 
+// T3 Code: an agent running a long command is silent in its transcript but still listed as running.
+var t3Database = Path.Combine(Path.GetTempPath(), "rg-t3-" + Guid.NewGuid().ToString("N") + ".sqlite");
+[System.Runtime.InteropServices.DllImport("winsqlite3.dll")] static extern int sqlite3_open([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPUTF8Str)] string file, out nint db);
+[System.Runtime.InteropServices.DllImport("winsqlite3.dll")] static extern int sqlite3_exec(nint db, [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPUTF8Str)] string sql, nint callback, nint argument, nint error);
+[System.Runtime.InteropServices.DllImport("winsqlite3.dll")] static extern int sqlite3_close(nint db);
+_ = sqlite3_open(t3Database, out var t3Handle);
+_ = sqlite3_exec(t3Handle, """
+    create table orchestration_v2_projection_runs(run_id text, thread_id text, provider text, status text, payload_json text);
+    create table orchestration_v2_projection_threads(thread_id text, payload_json text);
+    create table orchestration_v2_projection_subagents(run_id text, child_thread_id text, driver text, status text, payload_json text);
+    insert into orchestration_v2_projection_runs values
+        ('r1','main','antigravity','running','{"modelSelection":{"model":"big"}}'),
+        ('r2','child','codex','running','{"modelSelection":{"model":"delegated"}}'),
+        ('r3','later','antigravity','queued','{}'),
+        ('r4','old','claudeAgent','completed','{}');
+    insert into orchestration_v2_projection_threads values ('main','{}'), ('child','{"lineage":{"relationshipToParent":"subagent"}}');
+    insert into orchestration_v2_projection_subagents values
+        ('r1','child','codex','running','{"model":"delegated"}'),
+        ('r1',null,'claudeAgent','running','{"model":"native"}'),
+        ('r1',null,'antigravity','idle','{"model":"stale"}'),
+        ('r4',null,'claudeAgent','running','{"model":"orphan"}');
+    """, 0, 0, 0);
+_ = sqlite3_close(t3Handle);
+var t3Agents = T3Runs.Read(t3Database);
+Check("T3 agents and subagents are listed once each with their model, leaving out queued, idle and orphaned ones",
+    t3Agents.SequenceEqual([new T3Agent("gemini", "big", false), new T3Agent("codex", "delegated", true), new T3Agent("claude", "native", true)]));
+Check("a missing T3 database counts no agents", T3Runs.Read(t3Database + ".missing").Count == 0);
+File.Delete(t3Database);
+
 // Usage history: synthetic transcripts in a temporary home, read in UTC so day boundaries are fixed.
 var usageRoot = Path.Combine(Path.GetTempPath(), "rg-usage-" + Guid.NewGuid().ToString("N"));
 var usageNow = new DateTimeOffset(2026, 12, 3, 12, 0, 0, TimeSpan.Zero);
