@@ -400,6 +400,13 @@ struct SettingsView: View {
                     .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
 
+                if !state.activitySubagentHooksInstalled {
+                    smallButton("Update activity hooks") { state.setActivityOrbEnabled(true) }
+                }
+                Text("To enable Codex subagent counts, review the ReserveGauge hooks with /hooks in Codex.")
+                    .font(.system(size: 9.5)).foregroundStyle(Theme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+
                 Toggle("Show running agents in the app", isOn: Binding(
                     get: { state.settings.showAgentsInApp },
                     set: { state.settings.showAgentsInApp = $0 }

@@ -33,6 +33,7 @@ final class ActivityMonitor: ObservableObject {
     @Published private(set) var claudeActive: Int = 0
     @Published private(set) var codexActive: Int = 0
     @Published private(set) var antigravityActive: Int = 0
+    @Published private(set) var activeSubagents: [Provider: Int] = [:]
 
     /// A working record older than this is treated as stale (a missed hook),
     /// so a stuck "working" can't pin the orb on forever.
@@ -188,6 +189,7 @@ final class ActivityMonitor: ObservableObject {
         if claudeActive != 0 { claudeActive = 0 }
         if codexActive != 0 { codexActive = 0 }
         if antigravityActive != 0 { antigravityActive = 0 }
+        if !activeSubagents.isEmpty { activeSubagents = [:] }
     }
 
     // MARK: - File-system watches
@@ -269,41 +271,88 @@ final class ActivityMonitor: ObservableObject {
         return c
     }
 
-    nonisolated static func scanT3ActiveCounts(stateDirectory: URL) -> [Provider: Int] {
-        // T3 holds an exclusive SQLite transaction in this separate file while
-        // its server is alive. A stopped server can leave running rows behind.
+    struct T3Activity: Equatable {
+        var running: [Provider: Int] = [:]
+        var subagents: [Provider: Int] = [:]
+    }
+
+    nonisolated static func scanT3Activity(stateDirectory: URL) -> T3Activity {
+        // The exclusive lock disappears when the T3 server exits, even if
+        // its database still contains unfinished runs.
         var owner: OpaquePointer?
         defer { sqlite3_close(owner) }
         let lockPath = stateDirectory.appendingPathComponent("server-owner.sqlite").path
         guard sqlite3_open_v2(lockPath, &owner, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
-              sqlite3_exec(owner, "SELECT name FROM sqlite_master LIMIT 1", nil, nil, nil) == SQLITE_BUSY else { return [:] }
+              sqlite3_exec(owner, "SELECT name FROM sqlite_master LIMIT 1", nil, nil, nil) == SQLITE_BUSY else { return .init() }
 
         var database: OpaquePointer?
         defer { sqlite3_close(database) }
         let databasePath = stateDirectory.appendingPathComponent("statev2.sqlite").path
-        guard sqlite3_open_v2(databasePath, &database, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return [:] }
-        // Only read provider and counts. No message content or thread identifiers
-        // leave SQLite. Waiting for input or approval is not agent work.
-        let query = """
-            SELECT provider, COUNT(DISTINCT thread_id)
-            FROM orchestration_v2_projection_runs
+        guard sqlite3_open_v2(databasePath, &database, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return .init() }
+
+        let activeRuns = """
+            SELECT DISTINCT provider, thread_id FROM orchestration_v2_projection_runs
             WHERE status IN ('starting', 'running') AND completed_at IS NULL
-                AND provider IN ('codex', 'claudeAgent', 'antigravity')
-            GROUP BY provider
             """
-        var statement: OpaquePointer?
-        defer { sqlite3_finalize(statement) }
-        guard sqlite3_prepare_v2(database, query, -1, &statement, nil) == SQLITE_OK else { return [:] }
+        // A T3-managed child can appear in both tables. Count it as a subagent
+        // while excluding its thread from the parent-run count.
+        let withSubagents = """
+            WITH active_runs AS (\(activeRuns)), active_children AS (
+                SELECT DISTINCT provider, child_thread_id,
+                       CASE WHEN child_thread_id IS NULL THEN 'native:' || subagent_id
+                            ELSE 'thread:' || child_thread_id END AS agent
+                FROM orchestration_v2_projection_subagents
+                WHERE status = 'running' AND completed_at IS NULL
+            ),
+            totals AS (
+                SELECT provider, COUNT(*) AS running, 0 AS children FROM active_runs r
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM active_children c
+                    WHERE c.provider = r.provider AND c.child_thread_id = r.thread_id
+                )
+                GROUP BY provider
+                UNION ALL
+                SELECT provider, COUNT(DISTINCT agent), COUNT(DISTINCT agent) FROM active_children GROUP BY provider
+            )
+            SELECT provider, SUM(running), SUM(children) FROM totals GROUP BY provider
+            """
+        let runsOnly = "SELECT provider, COUNT(*), 0 FROM (\(activeRuns)) GROUP BY provider"
         let providers: [String: Provider] = ["codex": .codex, "claudeAgent": .claude, "antigravity": .antigravity]
-        var counts: [Provider: Int] = [:]
-        var result = sqlite3_step(statement)
-        while result == SQLITE_ROW {
-            if let name = sqlite3_column_text(statement, 0), let provider = providers[String(cString: name)] {
-                counts[provider] = Int(sqlite3_column_int64(statement, 1))
+
+        func read(_ sql: String) -> T3Activity? {
+            var statement: OpaquePointer?
+            defer { sqlite3_finalize(statement) }
+            guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else { return nil }
+            var output = T3Activity()
+            var result = sqlite3_step(statement)
+            while result == SQLITE_ROW {
+                if let name = sqlite3_column_text(statement, 0), let provider = providers[String(cString: name)] {
+                    output.running[provider] = Int(sqlite3_column_int64(statement, 1))
+                    let children = Int(sqlite3_column_int64(statement, 2))
+                    if children > 0 { output.subagents[provider] = children }
+                }
+                result = sqlite3_step(statement)
             }
-            result = sqlite3_step(statement)
+            return result == SQLITE_DONE ? output : nil
         }
-        return result == SQLITE_DONE ? counts : [:]
+
+        // Older T3 schemas can still supply root-run activity.
+        return read(withSubagents) ?? read(runsOnly) ?? .init()
+    }
+
+    nonisolated static func scanHookSubagents(dir: URL, now: Date = Date()) -> Int {
+        // Limit the lifetime of an orphaned start marker after a provider crash.
+        let cutoff = now.addingTimeInterval(-3600)
+        let entries = (try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        return entries.filter { url in
+            guard url.pathExtension == "json",
+                  let info = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]),
+                  info.isRegularFile == true, let modified = info.contentModificationDate else { return false }
+            return modified >= cutoff && modified <= now
+        }.count
     }
 
     private func pollCodexAndRecompute() {
@@ -313,6 +362,7 @@ final class ActivityMonitor: ObservableObject {
         let roots = codexSessionRoots
         let transcriptDir = claudeProjectsDir
         let hookDir = claudeSessionsDir
+        let subagentDir = activityDir.appendingPathComponent("subagents")
         let window = codexActiveWindow
         let freshness = freshnessWindow
         let t3Directory = homeDirectory.appendingPathComponent(".t3/userdata")
@@ -320,15 +370,23 @@ final class ActivityMonitor: ObservableObject {
             let codex = ActivityMonitor.scanCodexActiveCount(roots: roots, window: window)
             let transcripts = ActivityMonitor.scanClaudeActiveCount(dir: transcriptDir, window: window)
             let hooks = ActivityMonitor.scanClaudeHookCount(dir: hookDir, freshness: freshness)
-            let t3 = ActivityMonitor.scanT3ActiveCounts(stateDirectory: t3Directory)
+            let t3 = ActivityMonitor.scanT3Activity(stateDirectory: t3Directory)
+            let claudeChildren = ActivityMonitor.scanHookSubagents(dir: subagentDir.appendingPathComponent("claude"))
+            let codexChildren = ActivityMonitor.scanHookSubagents(dir: subagentDir.appendingPathComponent("codex"))
+            var subagents = t3.subagents
+            for (provider, count) in [(Provider.claude, claudeChildren), (.codex, codexChildren)] where count > 0 {
+                subagents[provider] = max(count, subagents[provider, default: 0])
+            }
+            let visibleSubagents = subagents
             Task { @MainActor in
                 guard let self, self.running, self.generation == scanGeneration else { return }
                 self.scanInFlight = false
                 // A T3 run can also write a CLI transcript. Use the larger
                 // count so the same work cannot count twice across sources.
-                self.codexActiveCount = max(codex, t3[.codex, default: 0])
-                self.claudePollCount = max(transcripts, t3[.claude, default: 0])
-                let antigravity = t3[.antigravity, default: 0]
+                self.codexActiveCount = max(codex, t3.running[.codex, default: 0], codexChildren)
+                self.claudePollCount = max(transcripts, t3.running[.claude, default: 0], claudeChildren)
+                if self.activeSubagents != visibleSubagents { self.activeSubagents = visibleSubagents }
+                let antigravity = t3.running[.antigravity, default: 0]
                 if self.antigravityActive != antigravity { self.antigravityActive = antigravity }
                 self.claudeHookCount = hooks
                 // Adaptive cadence: fast while active / slow when idle, eased on battery.

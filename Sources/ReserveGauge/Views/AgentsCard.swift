@@ -39,11 +39,15 @@ struct AgentsCard: View {
     }
 
     private func activityRow(_ provider: DisplayProvider, state: ToolActivity, count: Int, nameOffset: CGFloat) -> some View {
-        row(provider, status: statusText(state, count: count), color: statusColor(state)) {
+        let subagents = state == .working ? monitor.activeSubagents[provider.forecastProvider ?? .antigravity, default: 0] : 0
+        let status = statusText(state, count: count)
+        let detail = subagents == 1 ? "1 subagent" : "\(subagents) subagents"
+        return row(provider, status: subagents > 0 ? "\(status) · \(detail)" : status, color: statusColor(state)) {
             ProviderActivityMark(provider: provider, working: state == .working)
         }
         .contentShape(Rectangle())
-        .quickHelp(tooltip(provider.name, state, count: count), xOffset: nameOffset)
+        .quickHelp(subagents > 0 ? "\(tooltip(provider.name, state, count: count)), including \(detail)"
+                   : tooltip(provider.name, state, count: count), xOffset: nameOffset)
     }
 
     private func row<Mark: View>(_ provider: DisplayProvider, status: String, color: Color,

@@ -6,7 +6,8 @@ import Foundation
 /// program was configured before (e.g. a Computer Use client).
 ///
 /// Safety guarantees:
-///  - only ever touches the top-level `notify =` line in ~/.codex/config.toml;
+///  - in config.toml, only touches the top-level `notify =` line;
+///  - merges ReserveGauge subagent hooks into hooks.json;
 ///  - persists the previous notify array to a sidecar so uninstall restores it;
 ///  - backs up config.toml before any change.
 enum CodexActivityHookInstaller {
@@ -23,6 +24,17 @@ enum CodexActivityHookInstaller {
     }
 
     private static var configURL: URL { CodexConfigReader.configURL }
+
+    private static var hooksURL: URL { configURL.deletingLastPathComponent().appendingPathComponent("hooks.json") }
+
+    static var subagentsInstalled: Bool {
+        ClaudeActivityHookInstaller.subagentsInstalled(tool: "codex", at: hooksURL)
+    }
+
+    static func configureSubagents(installing: Bool) -> Bool {
+        if installing { LocalFileStore.ensureDirectories() }
+        return ClaudeActivityHookInstaller.configureCodexSubagents(at: hooksURL, installing: installing)
+    }
 
     private struct Previous: Codable {
         let argv: [String]

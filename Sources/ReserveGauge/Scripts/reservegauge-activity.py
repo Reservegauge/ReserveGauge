@@ -20,6 +20,9 @@ writes a per-session file so the app can count concurrent Claude sessions:
     <AppSupport>/ReserveGauge/activity/claude-sessions/<session_id>.json
     {"state": "working"|"done", "ts": <epoch seconds>}
 
+Subagent lifecycle hooks write only active markers under activity/subagents.
+These markers are separate from turn completion and never trigger alerts.
+
 Design rules:
   - Never crash the caller: all work is wrapped in try/except and we exit 0.
   - Never write anything beyond the small state files.
@@ -77,6 +80,49 @@ def write_session_state(session_id, state):
     _write_record(os.path.join(CLAUDE_SESSIONS, sid + ".json"), state)
 
 
+SUBAGENT_EVENTS = {
+    "subagent-working": "SubagentStart",
+    "subagent-done": "SubagentStop",
+    "session-ended": "SessionEnd",
+}
+
+
+def safe_id(value):
+    return isinstance(value, str) and 0 < len(value) <= 96 and SESSION_ID_OK.issuperset(value)
+
+
+def record_subagent(tool, state, payload):
+    if payload.get("hook_event_name") != SUBAGENT_EVENTS[state]:
+        return
+    session = payload.get("session_id")
+    if not safe_id(session):
+        return
+    directory = os.path.join(ACTIVITY, "subagents", tool)
+    prefix = session + "."
+    if state == "session-ended":
+        if os.path.isdir(directory):
+            for name in os.listdir(directory):
+                if name.startswith(prefix) and name.endswith(".json"):
+                    remove_marker(os.path.join(directory, name))
+        return
+    agent = payload.get("agent_id")
+    if not safe_id(agent):
+        return
+    path = os.path.join(directory, prefix + agent + ".json")
+    if state == "subagent-working":
+        os.makedirs(directory, exist_ok=True)
+        _write_record(path, "working")
+    else:
+        remove_marker(path)
+
+
+def remove_marker(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
 def drain_stdin():
     """Read Claude Code's hook JSON payload from stdin (best-effort).
 
@@ -104,7 +150,13 @@ def main(payload):
         return
     tool = sys.argv[1].strip().lower()
     state = sys.argv[2].strip().lower()
-    if tool not in VALID_TOOLS or state not in VALID_STATES:
+    if tool not in VALID_TOOLS:
+        return
+    if state in SUBAGENT_EVENTS:
+        if payload is not None:
+            record_subagent(tool, state, payload)
+        return
+    if state not in VALID_STATES:
         return
     write_state(tool, state)
     # Per-session Claude tracking, when the hook payload carries a session_id.

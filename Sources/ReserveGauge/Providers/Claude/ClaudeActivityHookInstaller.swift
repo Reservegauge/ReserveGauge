@@ -1,8 +1,7 @@
 import Foundation
 
 /// Installs/uninstalls Claude Code hooks that record activity for the menu-bar
-/// orb. Registers a `UserPromptSubmit` hook (writes working) and a `Stop` hook
-/// (writes done) in ~/.claude/settings.json.
+/// orb, including the start and stop of Claude Code subagents.
 ///
 /// Safety guarantees:
 ///  - only ever touches the `hooks` key (never statusLine or anything else);
@@ -14,9 +13,14 @@ enum ClaudeActivityHookInstaller {
     /// Marker embedded in our hook command so we can find/remove only our entries.
     private static let marker = "reservegauge-activity"
 
-    private static let hookEvents: [(event: String, state: String)] = [
+    private static let turnEvents: [(event: String, state: String)] = [
         ("UserPromptSubmit", "working"),
         ("Stop", "done"),
+    ]
+    private static let subagentEvents: [(event: String, state: String)] = [
+        ("SubagentStart", "subagent-working"),
+        ("SubagentStop", "subagent-done"),
+        ("SessionEnd", "session-ended"),
     ]
 
     /// Where ReserveGauge keeps its copy of the activity script for installation.
@@ -27,60 +31,75 @@ enum ClaudeActivityHookInstaller {
     // MARK: - Status
 
     static func isInstalled() -> Bool {
-        guard let settings = readSettings(),
-              let hooks = settings["hooks"] as? [String: Any] else { return false }
-        // Installed when both our events carry a marked entry.
-        return hookEvents.allSatisfy { ours(in: hooks[$0.event], state: $0.state) }
+        installed(at: ClaudePaths.settingsURL, tool: "claude", events: turnEvents)
+    }
+
+    static func subagentsInstalled(tool: String, at url: URL) -> Bool {
+        installed(at: url, tool: tool, events: subagentEvents)
+    }
+
+    static var claudeSubagentsInstalled: Bool {
+        subagentsInstalled(tool: "claude", at: ClaudePaths.settingsURL)
     }
 
     static func currentStatus() -> String {
         isInstalled() ? "Installed" : "Not installed"
     }
 
-    // MARK: - Install
-
     @discardableResult
     static func install() -> Bool {
         LocalFileStore.ensureDirectories()
-        guard deployScript() != nil else {
-            AppLogger.shared.error("Activity hook: bundled script missing")
-            return false
-        }
-
-        return edit(installing: true)
+        return deployScript() && edit(at: ClaudePaths.settingsURL, tool: "claude",
+                                      events: turnEvents + subagentEvents, installing: true)
     }
 
     @discardableResult
-    static func uninstall() -> Bool { edit(installing: false) }
-
-    private static func command(_ state: String) -> String {
-        "python3 \"\(installedScriptURL.path)\" claude \(state)  # \(marker)"
+    static func uninstall() -> Bool {
+        edit(at: ClaudePaths.settingsURL, tool: "claude",
+             events: turnEvents + subagentEvents, installing: false)
     }
 
-    private static func ours(in value: Any?, state: String) -> Bool {
+    static func configureCodexSubagents(at url: URL, installing: Bool) -> Bool {
+        guard !installing || deployScript() else { return false }
+        return edit(at: url, tool: "codex", events: subagentEvents, installing: installing)
+    }
+
+    private static func command(_ state: String, tool: String) -> String {
+        "python3 \"\(installedScriptURL.path)\" \(tool) \(state)  # \(marker)"
+    }
+
+    private static func installed(at url: URL, tool: String,
+                                  events: [(event: String, state: String)]) -> Bool {
+        guard let data = try? Data(contentsOf: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let hooks = obj["hooks"] as? [String: Any] else { return false }
+        return events.allSatisfy { ours(in: hooks[$0.event], command: command($0.state, tool: tool)) }
+    }
+
+    private static func ours(in value: Any?, command: String) -> Bool {
         guard let entries = value as? [[String: Any]] else { return false }
         return entries.contains {
             ($0["hooks"] as? [[String: Any]])?.contains {
-                $0["type"] as? String == "command" && $0["command"] as? String == command(state)
+                $0["type"] as? String == "command" && $0["command"] as? String == command
             } == true
         }
     }
 
     // Match only the exact command template we shipped, including the support
     // directory, filename and marker. A foreign command can mention the marker.
-    private static func isLegacy(_ entry: [String: Any], state: String) -> Bool {
+    private static func isLegacy(_ entry: [String: Any], state: String, tool: String) -> Bool {
         guard entry["type"] as? String == "command", let value = entry["command"] as? String,
-              value != command(state) else { return false }
+              value != command(state, tool: tool) else { return false }
         let prefix = "python3 \"/"
-        let suffix = "/Library/Application Support/ReserveGauge/reservegauge-activity.py\" claude \(state)  # \(marker)"
+        let suffix = "/Library/Application Support/ReserveGauge/reservegauge-activity.py\" \(tool) \(state)  # \(marker)"
         guard value.hasPrefix(prefix), value.hasSuffix(suffix), value.count >= prefix.count + suffix.count else { return false }
         let home = value.dropFirst(prefix.count).dropLast(suffix.count)
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " /-._"))
         return !home.isEmpty && home.unicodeScalars.allSatisfy(allowed.contains)
     }
 
-    private static func edit(installing: Bool) -> Bool {
-        let url = ClaudePaths.settingsURL
+    private static func edit(at url: URL, tool: String, events: [(event: String, state: String)],
+                             installing: Bool) -> Bool {
         do {
             let original = try ActivityConfigFile.read(url)
             var settings: [String: Any] = [:]
@@ -91,7 +110,8 @@ enum ClaudeActivityHookInstaller {
             guard settings["hooks"] == nil || settings["hooks"] is [String: Any] else { return false }
             var hooks = settings["hooks"] as? [String: Any] ?? [:]
             var changed = false
-            for (event, state) in hookEvents {
+            for (event, state) in events {
+                let ownCommand = command(state, tool: tool)
                 guard hooks[event] == nil || hooks[event] is [[String: Any]] else { return false }
                 var groups = hooks[event] as? [[String: Any]] ?? []
                 guard groups.allSatisfy({ $0["hooks"] is [[String: Any]] }) else { return false }
@@ -99,7 +119,8 @@ enum ClaudeActivityHookInstaller {
                 groups = groups.compactMap { group in
                     let entries = group["hooks"] as! [[String: Any]]
                     let retained = entries.filter { entry in
-                        !isLegacy(entry, state: state) && (installing || entry["type"] as? String != "command" || entry["command"] as? String != command(state))
+                        !isLegacy(entry, state: state, tool: tool)
+                            && (installing || entry["type"] as? String != "command" || entry["command"] as? String != ownCommand)
                     }
                     guard retained.count != entries.count else { return group }
                     removed = true
@@ -108,8 +129,8 @@ enum ClaudeActivityHookInstaller {
                     copy["hooks"] = retained
                     return copy
                 }
-                if installing && !ours(in: groups, state: state) {
-                    groups.append(["hooks": [["type": "command", "command": command(state)]]])
+                if installing && !ours(in: groups, command: ownCommand) {
+                    groups.append(["hooks": [["type": "command", "command": ownCommand]]])
                 } else if !removed { continue }
                 if groups.isEmpty { hooks.removeValue(forKey: event) } else { hooks[event] = groups }
                 changed = true
@@ -122,31 +143,18 @@ enum ClaudeActivityHookInstaller {
         } catch { return false }
     }
 
-    /// Copy the bundled activity script into Application Support and chmod +x.
-    private static func deployScript() -> String? {
-        let dest = installedScriptURL
+    /// Replace the bundled hook script atomically while other sessions may call it.
+    private static func deployScript() -> Bool {
         let name = "reservegauge-activity"
         guard let src = Bundle.main.url(forResource: name, withExtension: "py")
-            ?? Bundle.module.url(forResource: name, withExtension: "py") else {
-            return nil
-        }
+            ?? Bundle.module.url(forResource: name, withExtension: "py") else { return false }
         do {
-            if FileManager.default.fileExists(atPath: dest.path) {
-                try FileManager.default.removeItem(at: dest)
-            }
-            try FileManager.default.copyItem(at: src, to: dest)
-            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dest.path)
-            return dest.path
+            try Data(contentsOf: src).write(to: installedScriptURL, options: .atomic)
+            return true
         } catch {
             AppLogger.shared.error("Activity script deploy failed: \(error.localizedDescription)")
-            return nil
+            return false
         }
-    }
-
-    private static func readSettings() -> [String: Any]? {
-        guard let data = try? Data(contentsOf: ClaudePaths.settingsURL),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-        return obj
     }
 
 }

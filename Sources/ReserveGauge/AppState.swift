@@ -384,6 +384,10 @@ final class AppState: ObservableObject {
             && !CodexActivityHookInstaller.isInstalled()
     }
 
+    var activitySubagentHooksInstalled: Bool {
+        ClaudeActivityHookInstaller.claudeSubagentsInstalled && CodexActivityHookInstaller.subagentsInstalled
+    }
+
     /// One-time consent accepted: write the hooks and start watching.
     func acceptActivityOrb() { setActivityOrbEnabled(true) }
 
@@ -398,11 +402,12 @@ final class AppState: ObservableObject {
         settings.activityHooksPrompted = true
         let claude = on ? ClaudeActivityHookInstaller.install() : ClaudeActivityHookInstaller.uninstall()
         let codex = on ? CodexActivityHookInstaller.install() : CodexActivityHookInstaller.uninstall()
-        let failures = [(claude, "Claude Code"), (codex, "Codex")].compactMap { $0.0 ? nil : $0.1 }
+        let codexSubagents = CodexActivityHookInstaller.configureSubagents(installing: on)
+        let failures = [(claude, "Claude Code"), (codex && codexSubagents, "Codex")].compactMap { $0.0 ? nil : $0.1 }
         activityHookError = failures.isEmpty ? nil :
             "Couldn’t update activity for " + failures.joined(separator: " and ") + ". Check the provider configuration and try again."
         // An unsuccessful removal needs an enabled switch so it can be retried.
-        settings.activityOrbEnabled = on ? (claude || codex) : !failures.isEmpty
+        settings.activityOrbEnabled = on ? (claude || codex || codexSubagents) : !failures.isEmpty
         if settings.activityOrbEnabled {
             activityMonitor.start()
             if on && settings.notificationsEnabled { NotificationManager.shared.requestAuthorizationIfNeeded() }
