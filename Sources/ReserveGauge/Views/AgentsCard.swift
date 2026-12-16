@@ -23,7 +23,10 @@ struct AgentsCard: View {
                             case .claude:
                                 activityRow(provider, state: settings.demoMode ? .done : monitor.claudeState,
                                             count: settings.demoMode ? 0 : monitor.claudeActive, nameOffset: 110)
-                            case .grok, .antigravity, .copilot:
+                            case .antigravity:
+                                activityRow(provider, state: monitor.antigravityActive > 0 ? .working : .idle,
+                                            count: monitor.antigravityActive, nameOffset: 110)
+                            case .grok, .copilot:
                                 row(provider, status: "Quota only", color: Theme.textSecondary) {
                                     ProviderCardMark(provider: provider)
                                 }

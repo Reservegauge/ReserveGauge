@@ -167,11 +167,14 @@ enum MenuBarTitleBuilder {
     }
 
     static func workingProviderMarks(_ readings: [MenuBarQuotaReading], claude: ToolActivity,
-                                     codex: ToolActivity, enabled: Bool) -> Set<DisplayProvider> {
+                                     codex: ToolActivity, antigravityActive: Bool = false,
+                                     enabled: Bool) -> Set<DisplayProvider> {
         guard enabled else { return [] }
-        return Set(readings.map(\.provider).filter {
-            ($0 == .claude && claude == .working) || ($0 == .codex && codex == .working)
-        })
+        var working: Set<DisplayProvider> = []
+        if claude == .working { working.insert(.claude) }
+        if codex == .working { working.insert(.codex) }
+        if antigravityActive { working.insert(.antigravity) }
+        return working.intersection(readings.map(\.provider))
     }
 
     static func showsIdleSymbol(status: ForecastStatus, hasTitle: Bool) -> Bool {

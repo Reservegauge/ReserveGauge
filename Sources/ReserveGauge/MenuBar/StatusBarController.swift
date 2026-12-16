@@ -22,6 +22,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
 
     private var cancellable: AnyCancellable?
     private var activityCancellable: AnyCancellable?
+    private var antigravityActivityCancellable: AnyCancellable?
     private var displayAccessibilityCancellable: AnyCancellable?
     private var appearanceCancellable: AnyCancellable?
     private let logoTide = MenuBarLogoTide()
@@ -79,6 +80,9 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
             .sink { [weak self] claude, codex, claudeN, codexN in
                 self?.applyActivityState(claude: claude, codex: codex, claudeN: claudeN, codexN: codexN)
             }
+        antigravityActivityCancellable = m.$antigravityActive
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.updateButton() }
         displayAccessibilityCancellable = NSWorkspace.shared.notificationCenter
             .publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)
             .receive(on: DispatchQueue.main)
@@ -148,6 +152,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
               MenuBarTitleBuilder.status(state: state) != .limited else { return [] }
         return state.settings.menuBarProviders.filter {
             ($0 == .codex && codexActivity == .working) || ($0 == .claude && claudeActivity == .working)
+                || ($0 == .antigravity && state.activityMonitor.antigravityActive > 0)
         }
     }
 
@@ -219,7 +224,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
             let readings = MenuBarTitleBuilder.quotaReadings(state: state)
             let stacked = mode == .stackedProviderMarks
             let working = MenuBarTitleBuilder.workingProviderMarks(readings, claude: claudeActivity, codex: codexActivity,
-                enabled: state.settings.activityOrbEnabled)
+                antigravityActive: state.activityMonitor.antigravityActive > 0, enabled: state.settings.activityOrbEnabled)
             let animated = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? [] : working
             if displayedMarks != readings || displayedMarksMode != mode || displayedWorkingMarks != working
                 || displayedAnimatedMarks != animated {
@@ -253,9 +258,14 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSWindowDelegate {
     }
 
     private func activityDescriptions(_ providers: Set<DisplayProvider>) -> [String] {
-        [DisplayProvider.codex, .claude].compactMap { provider in
+        [DisplayProvider.codex, .claude, .antigravity].compactMap { provider in
             guard providers.contains(provider) else { return nil }
-            let count = provider == .codex ? codexCount : claudeCount
+            let count: Int
+            switch provider {
+            case .codex: count = codexCount
+            case .claude: count = claudeCount
+            default: count = state.activityMonitor.antigravityActive
+            }
             return count > 1 ? "\(provider.name), \(count) agents working" : "\(provider.name), working"
         }
     }

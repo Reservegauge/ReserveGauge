@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import IOKit.ps
+import SQLite3
 
 /// Per-tool activity state for the menu-bar orb. Drives one fixed slot per tool.
 enum ToolActivity { case idle, working, done }
@@ -31,6 +32,7 @@ final class ActivityMonitor: ObservableObject {
     /// Number of actively-working agents per tool (0 when idle/done).
     @Published private(set) var claudeActive: Int = 0
     @Published private(set) var codexActive: Int = 0
+    @Published private(set) var antigravityActive: Int = 0
 
     /// A working record older than this is treated as stale (a missed hook),
     /// so a stuck "working" can't pin the orb on forever.
@@ -149,7 +151,7 @@ final class ActivityMonitor: ObservableObject {
     /// The poll cadence for the current activity + power state.
     private func desiredCodexInterval() -> TimeInterval {
         let ac = isOnACPower()
-        let active = codexActiveCount > 0 || claudePollCount > 0
+        let active = codexActiveCount > 0 || claudePollCount > 0 || antigravityActive > 0
         if active { return ac ? codexPollActiveAC : codexPollActiveBattery }
         return ac ? codexPollIdleAC : codexPollIdleBattery
     }
@@ -185,6 +187,7 @@ final class ActivityMonitor: ObservableObject {
         if codexState != .idle { codexState = .idle }
         if claudeActive != 0 { claudeActive = 0 }
         if codexActive != 0 { codexActive = 0 }
+        if antigravityActive != 0 { antigravityActive = 0 }
     }
 
     // MARK: - File-system watches
@@ -266,6 +269,43 @@ final class ActivityMonitor: ObservableObject {
         return c
     }
 
+    nonisolated static func scanT3ActiveCounts(stateDirectory: URL) -> [Provider: Int] {
+        // T3 holds an exclusive SQLite transaction in this separate file while
+        // its server is alive. A stopped server can leave running rows behind.
+        var owner: OpaquePointer?
+        defer { sqlite3_close(owner) }
+        let lockPath = stateDirectory.appendingPathComponent("server-owner.sqlite").path
+        guard sqlite3_open_v2(lockPath, &owner, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+              sqlite3_exec(owner, "SELECT name FROM sqlite_master LIMIT 1", nil, nil, nil) == SQLITE_BUSY else { return [:] }
+
+        var database: OpaquePointer?
+        defer { sqlite3_close(database) }
+        let databasePath = stateDirectory.appendingPathComponent("statev2.sqlite").path
+        guard sqlite3_open_v2(databasePath, &database, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return [:] }
+        // Only read provider and counts. No message content or thread identifiers
+        // leave SQLite. Waiting for input or approval is not agent work.
+        let query = """
+            SELECT provider, COUNT(DISTINCT thread_id)
+            FROM orchestration_v2_projection_runs
+            WHERE status IN ('starting', 'running') AND completed_at IS NULL
+                AND provider IN ('codex', 'claudeAgent', 'antigravity')
+            GROUP BY provider
+            """
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(database, query, -1, &statement, nil) == SQLITE_OK else { return [:] }
+        let providers: [String: Provider] = ["codex": .codex, "claudeAgent": .claude, "antigravity": .antigravity]
+        var counts: [Provider: Int] = [:]
+        var result = sqlite3_step(statement)
+        while result == SQLITE_ROW {
+            if let name = sqlite3_column_text(statement, 0), let provider = providers[String(cString: name)] {
+                counts[provider] = Int(sqlite3_column_int64(statement, 1))
+            }
+            result = sqlite3_step(statement)
+        }
+        return result == SQLITE_DONE ? counts : [:]
+    }
+
     private func pollCodexAndRecompute() {
         guard running, !scanInFlight else { return }
         scanInFlight = true
@@ -275,15 +315,21 @@ final class ActivityMonitor: ObservableObject {
         let hookDir = claudeSessionsDir
         let window = codexActiveWindow
         let freshness = freshnessWindow
+        let t3Directory = homeDirectory.appendingPathComponent(".t3/userdata")
         scanQueue.async { [weak self] in
             let codex = ActivityMonitor.scanCodexActiveCount(roots: roots, window: window)
             let transcripts = ActivityMonitor.scanClaudeActiveCount(dir: transcriptDir, window: window)
             let hooks = ActivityMonitor.scanClaudeHookCount(dir: hookDir, freshness: freshness)
+            let t3 = ActivityMonitor.scanT3ActiveCounts(stateDirectory: t3Directory)
             Task { @MainActor in
                 guard let self, self.running, self.generation == scanGeneration else { return }
                 self.scanInFlight = false
-                self.codexActiveCount = codex
-                self.claudePollCount = transcripts
+                // A T3 run can also write a CLI transcript. Use the larger
+                // count so the same work cannot count twice across sources.
+                self.codexActiveCount = max(codex, t3[.codex, default: 0])
+                self.claudePollCount = max(transcripts, t3[.claude, default: 0])
+                let antigravity = t3[.antigravity, default: 0]
+                if self.antigravityActive != antigravity { self.antigravityActive = antigravity }
                 self.claudeHookCount = hooks
                 // Adaptive cadence: fast while active / slow when idle, eased on battery.
                 self.scheduleCodexPoll(self.desiredCodexInterval())
