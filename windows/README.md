@@ -64,7 +64,7 @@ and has no analytics. Readings and settings stay in `%LOCALAPPDATA%\ReserveGauge
 
 - Each window shows when it resets in local time, such as "21:00 tomorrow", with the time left in brackets. Codex and Claude cards add a "Resets banked" line when the account has saved resets, with each one's expiry.
 - The forecast chart shows recorded usage and the projected path to reset. Smart uses local history, so estimates depend on the readings available on this PC. What-ifs compare how different usage rates would affect the selected window.
-- The Agents card and taskbar show activity for Codex, Claude Code and Gemini via Antigravity, including through T3 Code. Claude Code activity can also use optional hooks.
+- The Agents card and taskbar show activity for Codex, Claude Code and Gemini via Antigravity, including through T3 Code. It counts subagents through T3 Code, and Claude Code and Codex subagents elsewhere with the optional activity hooks in Settings. Codex runs its hooks only once you approve them with `/hooks`.
 - Trends and Daily usage use local Codex and Claude Code transcripts. Daily usage can show estimated spend. Extra usage appears when the provider reports it for the account.
 
 ## Limits of the preview

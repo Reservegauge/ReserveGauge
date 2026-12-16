@@ -88,6 +88,26 @@ internal static class AgentScan
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException) { return false; }
     }
 
+    /// <summary>A subagent marker this old is from a session that ended without saying so.</summary>
+    internal static readonly TimeSpan MarkerLife = TimeSpan.FromHours(1);
+
+    /// <summary>Subagents the hooks have marked as running. Markers past their life are deleted.</summary>
+    internal static int Subagents(string folder, DateTime nowUtc)
+    {
+        try
+        {
+            if (!Directory.Exists(folder)) { return 0; }
+            var running = 0;
+            foreach (var marker in new DirectoryInfo(folder).EnumerateFiles("*.json"))
+            {
+                if (nowUtc - marker.LastWriteTimeUtc < MarkerLife) { running++; continue; }
+                try { marker.Delete(); } catch (IOException) { }
+            }
+            return running;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return 0; }
+    }
+
     /// <summary>Working while any agent runs; afterwards finished, until the next run. Idle only before any run was seen.</summary>
     internal static AgentState Next(AgentState previous, int active) =>
         active > 0 ? AgentState.Working : previous == AgentState.Idle ? AgentState.Idle : AgentState.Finished;
@@ -178,7 +198,7 @@ internal static class HookSessions
 /// working agents have gone quiet, and a full scan once a minute catches anything a notification missed.</summary>
 internal static class AgentActivity
 {
-    internal sealed record Reading(AgentState State, int Count);
+    internal sealed record Reading(AgentState State, int Count, int Subagents = 0);
 
     /// <summary>One folder of transcripts. <paramref name="keep"/> is how long a write is remembered: a minute, or for
     /// Gemini as long as a quiet turn can still be running.</summary>
@@ -409,10 +429,11 @@ internal static class AgentActivity
         }
         foreach (var (key, seen) in counts)
         {
-            // The same agent usually shows in both, so take the larger rather than the sum.
-            var count = Math.Max(seen, t3.Count(agent => agent.Provider == key));
+            // The same agent usually shows in several sources, so take the larger rather than the sum.
+            var subagents = Math.Max(AgentScan.Subagents(Path.Combine(ClaudeHooks.SubagentsFolder, key), now), t3.Count(agent => agent.Provider == key && agent.Subagent));
+            var count = Math.Max(Math.Max(seen, subagents), t3.Count(agent => agent.Provider == key));
             var before = current.GetValueOrDefault(key, Idle);
-            var after = new Reading(AgentScan.Next(before.State, count), count);
+            var after = new Reading(AgentScan.Next(before.State, count), count, subagents);
             working |= after.State == AgentState.Working;
             if (after == before) { continue; }
             current[key] = after;
@@ -455,11 +476,13 @@ internal sealed class AgentsCard : ContentControl
             var watched = AgentActivity.Watches(provider.Key);
             var reading = AgentActivity.For(provider.Key);
             var row = new DockPanel { Margin = new Thickness(0, 8, 0, 0), MinHeight = 20 };
+            var children = reading.Subagents == 1 ? "1 subagent" : $"{reading.Subagents} subagents";
             var (text, tone, tip) = !watched
                 ? ("Quota only", Theme.Secondary, $"{provider.Name}: quota is read, agent activity is not")
                 : reading.State switch
                 {
-                    AgentState.Working => (reading.Count > 1 ? $"{reading.Count} running" : "Running", Theme.Text, $"{provider.Name}: {(reading.Count > 1 ? $"{reading.Count} agents" : "1 agent")} running now"),
+                    AgentState.Working => ((reading.Count > 1 ? $"{reading.Count} running" : "Running") + (reading.Subagents > 0 ? $" · {children}" : ""), Theme.Text,
+                        $"{provider.Name}: {(reading.Count > 1 ? $"{reading.Count} agents" : "1 agent")} running now" + (reading.Subagents > 0 ? $", including {children}" : "")),
                     AgentState.Finished => ("Finished", Theme.Safe, $"{provider.Name}: last run finished"),
                     _ => ("Idle", Theme.Tertiary, $"{provider.Name}: idle, nothing running"),
                 };

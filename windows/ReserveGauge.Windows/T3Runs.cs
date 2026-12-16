@@ -32,17 +32,20 @@ internal static class T3Runs
     // A delegated subagent has a run of its own and a subagent row, so it is listed once, from its run. A subagent the
     // provider runs itself has only the row, which counts while the run that started it is running.
     private const string Query = """
+        with active as (
+            select run_id, thread_id, provider, payload_json from orchestration_v2_projection_runs
+            where status in ('starting', 'running') and completed_at is null
+        )
         select r.provider, json_extract(r.payload_json, '$.modelSelection.model'),
             coalesce(json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent', 0)
             or exists(select 1 from orchestration_v2_projection_subagents s where s.child_thread_id = r.thread_id)
-        from orchestration_v2_projection_runs r left join orchestration_v2_projection_threads t on t.thread_id = r.thread_id
-        where r.status = 'running'
+        from active r left join orchestration_v2_projection_threads t on t.thread_id = r.thread_id
         union all
         select s.driver, json_extract(s.payload_json, '$.model'), 1
         from orchestration_v2_projection_subagents s
-        where s.status = 'running'
-            and s.run_id in (select run_id from orchestration_v2_projection_runs where status = 'running')
-            and (s.child_thread_id is null or s.child_thread_id not in (select thread_id from orchestration_v2_projection_runs where status = 'running'))
+        where s.status = 'running' and s.completed_at is null
+            and s.run_id in (select run_id from active)
+            and (s.child_thread_id is null or s.child_thread_id not in (select thread_id from active))
         """;
 
     /// <summary>Lists running agents in a T3 database. A missing, locked or differently shaped database lists none.</summary>

@@ -417,16 +417,18 @@ var t3Database = Path.Combine(Path.GetTempPath(), "rg-t3-" + Guid.NewGuid().ToSt
 [System.Runtime.InteropServices.DllImport("winsqlite3.dll")] static extern int sqlite3_close(nint db);
 _ = sqlite3_open(t3Database, out var t3Handle);
 _ = sqlite3_exec(t3Handle, """
-    create table orchestration_v2_projection_runs(run_id text, thread_id text, provider text, status text, payload_json text);
+    create table orchestration_v2_projection_runs(run_id text, thread_id text, provider text, status text, payload_json text, completed_at text);
     create table orchestration_v2_projection_threads(thread_id text, payload_json text);
-    create table orchestration_v2_projection_subagents(run_id text, child_thread_id text, driver text, status text, payload_json text);
-    insert into orchestration_v2_projection_runs values
+    create table orchestration_v2_projection_subagents(run_id text, child_thread_id text, driver text, status text, payload_json text, completed_at text);
+    insert into orchestration_v2_projection_runs (run_id, thread_id, provider, status, payload_json) values
         ('r1','main','antigravity','running','{"modelSelection":{"model":"big"}}'),
         ('r2','child','codex','running','{"modelSelection":{"model":"delegated"}}'),
         ('r3','later','antigravity','queued','{}'),
-        ('r4','old','claudeAgent','completed','{}');
+        ('r4','old','claudeAgent','completed','{}'),
+        ('r5','fresh','claudeAgent','starting','{"modelSelection":{"model":"warming"}}');
+    insert into orchestration_v2_projection_runs values ('r6','stale','codex','running','{}','2026-01-01');
     insert into orchestration_v2_projection_threads values ('main','{}'), ('child','{"lineage":{"relationshipToParent":"subagent"}}');
-    insert into orchestration_v2_projection_subagents values
+    insert into orchestration_v2_projection_subagents (run_id, child_thread_id, driver, status, payload_json) values
         ('r1','child','codex','running','{"model":"delegated"}'),
         ('r1',null,'claudeAgent','running','{"model":"native"}'),
         ('r1',null,'antigravity','idle','{"model":"stale"}'),
@@ -434,8 +436,8 @@ _ = sqlite3_exec(t3Handle, """
     """, 0, 0, 0);
 _ = sqlite3_close(t3Handle);
 var t3Agents = T3Runs.Read(t3Database);
-Check("T3 agents and subagents are listed once each with their model, leaving out queued, idle and orphaned ones",
-    t3Agents.SequenceEqual([new T3Agent("gemini", "big", false), new T3Agent("codex", "delegated", true), new T3Agent("claude", "native", true)]));
+Check("T3 agents and subagents, starting ones included, are listed once each with their model, leaving out queued, finished, idle and orphaned ones",
+    t3Agents.SequenceEqual([new T3Agent("gemini", "big", false), new T3Agent("claude", "warming", false), new T3Agent("codex", "delegated", true), new T3Agent("claude", "native", true)]));
 Check("a missing T3 database counts no agents", T3Runs.Read(t3Database + ".missing").Count == 0);
 File.Delete(t3Database);
 
@@ -577,13 +579,33 @@ try
     File.WriteAllText(claudeSettings, "{ // a comment\n \"theme\": \"dark\" }");
     Check("a settings file that cannot be parsed is left alone", ClaudeHooks.Install(claudeSettings, hookScript) is not null && File.ReadAllText(claudeSettings).Contains("// a comment", StringComparison.Ordinal));
 
+    // Codex shares the script; a user's own Codex hook must survive both directions.
+    var codexHooks = Path.Combine(hookHome, "codex", "hooks.json");
+    Check("without Codex on the PC no Codex file is made", ClaudeHooks.InstallCodex(codexHooks, hookScript) is null && !File.Exists(codexHooks));
+    Directory.CreateDirectory(Path.GetDirectoryName(codexHooks)!);
+    const string userCodex = """{ "hooks": { "PreToolUse": [ { "hooks": [ { "type": "command", "command": "guard.cmd" } ] } ] } }""";
+    File.WriteAllText(codexHooks, userCodex);
+    Check("removing hooks from a Codex file without ours leaves it byte for byte", ClaudeHooks.UninstallCodex(codexHooks) is null && File.ReadAllText(codexHooks) == userCodex);
+    File.WriteAllText(claudeSettings, "{}");
+    _ = ClaudeHooks.Install(claudeSettings, hookScript);
+    Check("hooks on without Codex's entries are offered an update", ClaudeHooks.NeedsUpdate(claudeSettings, codexHooks));
+    var codexInstalled = ClaudeHooks.InstallCodex(codexHooks, hookScript);
+    var codexAfter = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(codexHooks))!["hooks"]!;
+    Check("Codex gets subagent hooks beside the user's own",
+        codexInstalled is null && !ClaudeHooks.NeedsUpdate(claudeSettings, codexHooks)
+        && (string?)codexAfter["PreToolUse"]![0]!["hooks"]![0]!["command"] == "guard.cmd"
+        && ((string?)codexAfter["SubagentStart"]![0]!["hooks"]![0]!["command"])!.EndsWith(" codex", StringComparison.Ordinal)
+        && codexAfter["SubagentStop"] is not null && codexAfter["SessionEnd"] is not null && codexAfter["Stop"] is null);
+    Check("removing the Codex hooks leaves the user's own", ClaudeHooks.UninstallCodex(codexHooks) is null
+        && System.Text.Json.Nodes.JsonNode.DeepEquals(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(codexHooks)), System.Text.Json.Nodes.JsonNode.Parse(userCodex)));
+
     // The shipped script, run as Claude Code runs it: it keeps the state and transcript, never the prompt.
     if (OperatingSystem.IsWindows())
     {
         var transcriptPath = Path.Combine(hookHome, "session.jsonl");
-        int RunHook(string payload)
+        int RunHook(string payload, string argument = "")
         {
-            var start = new System.Diagnostics.ProcessStartInfo("powershell", $"-NoProfile -ExecutionPolicy Bypass -File \"{hookScript}\"") { RedirectStandardInput = true, UseShellExecute = false, CreateNoWindow = true };
+            var start = new System.Diagnostics.ProcessStartInfo("powershell", $"-NoProfile -ExecutionPolicy Bypass -File \"{hookScript}\" {argument}") { RedirectStandardInput = true, UseShellExecute = false, CreateNoWindow = true };
             start.Environment["LOCALAPPDATA"] = hookHome;
             using var process = System.Diagnostics.Process.Start(start)!;
             process.StandardInput.Write(payload);
@@ -604,6 +626,23 @@ try
         Check("the hook records the end of a turn", HookSessions.Parse(File.ReadAllText(record)) is { State: "done" });
         Check("the hook never fails Claude Code, even on input it cannot read", RunHook("not json") == 0 && RunHook("{\"session_id\":\"../../x\",\"hook_event_name\":\"Stop\"}") == 0
             && !File.Exists(Path.Combine(hookHome, "x.json")));
+
+        string Child(string hookEvent, string agent) => System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, string>
+        {
+            ["session_id"] = "abc-123", ["agent_id"] = agent, ["hook_event_name"] = hookEvent,
+        });
+        var subagents = Path.Combine(hookHome, "ReserveGauge", "activity", "subagents");
+        int Running(string tool) => AgentScan.Subagents(Path.Combine(subagents, tool), DateTime.UtcNow);
+        _ = RunHook(Child("SubagentStart", "a1"));
+        _ = RunHook(Child("SubagentStart", "a2"));
+        _ = RunHook(Child("SubagentStart", "c1"), "codex");
+        Check("each running subagent is counted for its own provider", Running("claude") == 2 && Running("codex") == 1);
+        _ = RunHook(Child("SubagentStop", "a1"));
+        Check("a stopped subagent is no longer counted", Running("claude") == 1);
+        _ = RunHook(Payload("SessionEnd"), "codex");
+        Check("a session's end clears its subagents, and Codex writes no Claude turn record",
+            Running("codex") == 0 && Running("claude") == 1 && HookSessions.Parse(File.ReadAllText(record)) is { State: "done" });
+        Check("a marker left for an hour is dropped", AgentScan.Subagents(Path.Combine(subagents, "claude"), DateTime.UtcNow + AgentScan.MarkerLife) == 0 && Running("claude") == 0);
     }
 }
 finally { Directory.Delete(hookHome, recursive: true); }

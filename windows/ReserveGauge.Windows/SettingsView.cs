@@ -101,17 +101,26 @@ internal static class SettingsView
             catch (Exception exception) when (exception is UnauthorizedAccessException or System.Security.SecurityException or System.IO.IOException) { }
             changed(false); // Re-reads the registry, so the box shows what really happened.
         }));
-        general.Children.Add(Theme.Check("Claude Code activity hooks", "Claude Code activity hooks", ClaudeHooks.IsInstalled(), on =>
+        void SetHooks(bool on)
         {
-            hookProblem = on ? ClaudeHooks.Install() : ClaudeHooks.Uninstall();
+            var claude = on ? ClaudeHooks.Install() : ClaudeHooks.Uninstall();
+            var codex = on ? claude is null ? ClaudeHooks.InstallCodex() : null : ClaudeHooks.UninstallCodex();
+            hookProblem = claude ?? codex;
+            // Nothing will remove the markers once the hooks are off.
+            if (!on) { try { System.IO.Directory.Delete(ClaudeHooks.SubagentsFolder, recursive: true); } catch (System.Exception exception) when (exception is System.IO.IOException or UnauthorizedAccessException) { } }
             // The app watches the hooks' folder from the start, before the first hook writes to it.
-            if (on && hookProblem is null) { try { System.IO.Directory.CreateDirectory(ClaudeHooks.RecordsFolder); } catch (System.IO.IOException) { } }
+            if (on && claude is null) { try { System.IO.Directory.CreateDirectory(ClaudeHooks.RecordsFolder); } catch (System.IO.IOException) { } }
             AgentActivity.Rescan();
-            changed(false); // Re-reads Claude Code's settings, so the box shows what really happened.
-        }));
+            changed(false); // Re-reads the settings files, so the box shows what really happened.
+        }
+        general.Children.Add(Theme.Check("Activity hooks", "Claude Code and Codex activity hooks", ClaudeHooks.IsInstalled(), SetHooks));
         general.Children.Add(Gap(Theme.Label(hookProblem
-            ?? "Keeps a Claude Code turn showing as working through long, quiet steps, and stops it when the turn ends. Adds small hooks to Claude Code's settings; turning this off removes them.",
+            ?? "Keeps a Claude Code turn showing as working through long, quiet steps, and counts Claude Code and Codex subagents. Adds small hooks to their settings; turning this off removes them. For Codex, approve them once with /hooks.",
             11, hookProblem is null ? Theme.Tertiary : Theme.Watch), 5, 10));
+        if (ClaudeHooks.NeedsUpdate())
+        {
+            general.Children.Add(Theme.PlainButton("Update activity hooks", () => SetHooks(true)));
+        }
         general.Children.Add(Rule());
         general.Children.Add(UpdateRow(owner));
         into.Children.Add(Theme.CardOf(general));
