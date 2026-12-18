@@ -146,11 +146,13 @@ struct AntigravityUsageCard: View {
                         .font(.system(size: 10.5))
                         .foregroundStyle(Theme.textSecondary)
                 } else if let reset = bucket.reset {
-                    let time = TimeFormatting.clockWithDay(reset)
-                    Label(time, systemImage: "clock")
+                    let time = TimeFormatting.clockWithDay(reset, now: now)
+                    let countdown = TimeFormatting.countdown(reset.timeIntervalSince(now))
+                    Label("\(time) (\(countdown))", systemImage: "clock")
                         .font(.system(size: 10.5))
                         .foregroundStyle(Theme.textSecondary)
-                        .accessibilityLabel("Resets \(time)")
+                        .multilineTextAlignment(.trailing)
+                        .accessibilityLabel("Resets \(time), \(countdown) remaining")
                 }
             }
             if active {
