@@ -242,11 +242,11 @@ final class ActivityMonitor: ObservableObject {
                                          includingPropertiesForKeys: [.contentModificationDateKey],
                                          options: [.skipsHiddenFiles]) else { continue }
             for case let url as URL in en {
-                guard url.pathExtension == "jsonl",
-                      url.lastPathComponent.hasPrefix("rollout-"),
-                      let date = try? url.resourceValues(forKeys: [.contentModificationDateKey])
-                        .contentModificationDate, date >= cutoff else { continue }
-                active.insert(url.lastPathComponent)
+                // Most sessions are old. Check the prefetched date before extracting the filename.
+                guard let date = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+                        .contentModificationDate, date >= cutoff, url.pathExtension == "jsonl" else { continue }
+                let filename = url.lastPathComponent
+                if filename.hasPrefix("rollout-") { active.insert(filename) }
             }
         }
         return active.count
@@ -263,9 +263,8 @@ final class ActivityMonitor: ObservableObject {
                                      options: [.skipsHiddenFiles]) else { return 0 }
         var c = 0
         for case let url as URL in en {
-            guard url.pathExtension == "jsonl",
-                  let d = try? url.resourceValues(forKeys: [.contentModificationDateKey])
-                    .contentModificationDate, d >= cutoff else { continue }
+            guard let d = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+                    .contentModificationDate, d >= cutoff, url.pathExtension == "jsonl" else { continue }
             c += 1
         }
         return c
